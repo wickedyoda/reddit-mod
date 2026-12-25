@@ -1,0 +1,34 @@
+services:
+  reddit-mod:
+    build: .
+    image: reddit-mod:local
+    container_name: reddit-mod
+    restart: unless-stopped
+    ports:
+      - "${CONSOLE_BIND_LAN:-10.0.86.12}:8088:8080"
+      - "${CONSOLE_BIND_TAILNET:-100.117.162.55}:8088:8080"   # tailnet for Uptime Kuma
+    env_file: .env
+    volumes:
+      - reddit-mod-state:/data
+    secrets:
+      - reddit_refresh_token
+      - reddit_client_auth
+      - webgui_auth
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+secrets:
+  reddit_refresh_token:
+    file: ./secrets/reddit_refresh_token
+  reddit_client_auth:
+    file: ./secrets/reddit_client_auth
+  webgui_auth:
+    file: ./secrets/webgui_auth
+
+volumes:
+  reddit-mod-state:

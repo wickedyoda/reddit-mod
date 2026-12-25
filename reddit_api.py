@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Shared Reddit OAuth helpers for the r/glinet mod console / wiki sync bot.
+
+Auth: refresh token + client authorization header, read from Docker secrets
+(/run/secrets/reddit_refresh_token, /run/secrets/reddit_client_auth).
+Access token is cached in a state file (/data/token.json).
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+SUBREDDIT = os.environ.get("SUBREDDIT", "glinet")
+UA = os.environ.get("REDDIT_USER_AGENT", "linux:glinet-mod-console:1.0 (by /u/wickedwarlock84)")
+STATE = Path(os.environ.get("TOKEN_STATE", "/data/token.json"))
+SECRETS = Path(os.environ.get("SECRETS_DIR", "/run/secrets"))
+
+
+def secret(name: str) -> str:
+    return (SECRETS / name).read_text().strip()
+
+
+def load_state() -> dict:
+    try:
+        return json.loads(STATE.read_text())
+    except Exception:
+        return {}
+
+
+def save_state(state: dict) -> None:
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state))
+    os.chmod(tmp, 0o600)
+    tmp.replace(STATE)
+
+
+def access_token() -> str:
+    st = load_state()
+    if st.get("access_token") and st.get("expires_at", 0) > time.time() + 60:
+        return st["access_token"]
+    refresh = st.get("refresh_token") or secret("reddit_refresh_token")
+    data = urllib.parse.urlencode({"grant_type": "refresh_token", "refresh_token": refresh}).encode()
+    req = urllib.request.Request(
+        "https://www.reddit.com/api/v1/access_token",
+        data=data,
+        headers={"Authorization": secret("reddit_client_auth"), "User-Agent": UA},
+    )
+    with urllib.request.urlopen(req, timeout=30) as r:
+        j = json.load(r)
+    st["access_token"] = j["access_token"]
+    st["expires_at"] = time.time() + int(j.get("expires_in", 3600)) - 60
+    if j.get("refresh_token"):
+        st["refresh_token"] = j["refresh_token"]
+    save_state(st)
+    return st["access_token"]
+
+
+def http_json(url: str, method: str = "GET", form: dict | None = None, timeout: int = 45):
+    headers = {"Authorization": "bearer " + access_token(), "User-Agent": UA, "Accept": "application/json"}
+    data = urllib.parse.urlencode(form).encode() if form is not None else None
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read().decode("utf-8", "replace")
+            return r.status, (json.loads(raw) if raw else {})
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", "replace")
+        try:
+            return e.code, json.loads(raw)
+        except Exception:
+            return e.code, {"raw": raw[:300]}

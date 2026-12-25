@@ -1,0 +1,7 @@
+.env
+secrets/
+__pycache__/
+*.pyc
+*.db
+*.db-*
+session_secret
