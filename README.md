@@ -13,7 +13,10 @@ Docker container on docker2: `http://10.0.86.12:8088` (LAN) and
   picker**) · Spam · Lock/Unlock · Ignore reports · **Ban author** · **post flair** picker.
 - **User actions** — ban (reason/note/duration/ban message), unban, mute, unmute, approve
   contributor.
-- **Modmail** — recent conversations, thread view, reply.
+- **Modmail** — recent conversations, thread view and the full action set:
+  reply (with **internal mod note** and **hide username / reply as subreddit** options),
+  archive/unarchive, highlight/unhighlight, mute (3 / 7 / 28 days), unmute,
+  mark read / unread — `POST /api/modmail/<id>/action` + `POST /api/modmail/<id>/reply`.
 - **Mod log** and **Subreddit** info (subscribers, moderators with permissions).
 - **Rules** — view and edit the subreddit rules from the GUI: add, update (short name, kind
   link/comment/all, violation reason, description) and delete.
@@ -106,3 +109,15 @@ server {
 | `IDLE_TIMEOUT` | `3600` | idle logout: sessions expire after this many seconds without a request (1 hour) |
 
 Set `TRUST_PROXY=1` and `COOKIE_SECURE=1` in `.env`, then `docker compose up -d --force-recreate`.
+
+## Logs
+
+Everything goes to the container log (`docker logs -f reddit-mod`):
+
+- `[http]` one line per request — remote addr, console user, method, path, status
+- `[audit]` every action (logins, moderation, mail, rules, wiki sync) — also appended to
+  `/data/audit.log` (JSONL) and exportable from the GUI
+- wiki sync lines + startup banner + waitress server log
+
+`/api/modmail/<id>/action` accepts `archive|unarchive|highlight|unhighlight|mute|unmute|read|unread`
+(`days: 3|7|28` for mute).
