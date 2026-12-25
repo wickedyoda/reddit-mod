@@ -730,6 +730,32 @@ def api_moderate():
     return jsonify(moderate(thing_id, action, str(body.get("reason_id", "")), str(body.get("mod_note", ""))))
 
 
+@app.post("/api/moderate/bulk")
+@login_required()
+def api_moderate_bulk():
+    body = request.get_json(silent=True) or {}
+    ids = body.get("ids") or []
+    action = str(body.get("action", ""))
+    if not isinstance(ids, list) or not ids or len(ids) > 100:
+        return jsonify({"ok": False, "error": "ids must be a list of 1..100"}), 400
+    if action not in MODERATE_ACTIONS:
+        return jsonify({"ok": False, "error": f"unknown action {action!r}"}), 400
+    ids = [str(i) for i in ids if str(i).startswith(("t1_", "t3_"))]
+    if not ids:
+        return jsonify({"ok": False, "error": "no valid ids"}), 400
+    results = []
+    succeeded = failed = 0
+    for thing_id in ids:
+        res = moderate(thing_id, action, str(body.get("reason_id", "")), str(body.get("mod_note", "")))
+        results.append({"id": thing_id, "ok": res.get("ok"), "status": res.get("status"), "error": res.get("error")})
+        if res.get("ok"):
+            succeeded += 1
+        else:
+            failed += 1
+        time.sleep(0.15)
+    return jsonify({"ok": failed == 0, "succeeded": succeeded, "failed": failed, "results": results})
+
+
 @app.post("/api/useraction")
 @login_required()
 def api_useraction():
@@ -971,6 +997,19 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
 <main>
 <section id="tab-modqueue" class="on">
   <div class="row"><div id="mq-status" class="meta">loading…</div><button class="primary" id="mq-reload">Reload</button></div>
+  <div class="card" id="mq-bulk">
+    <div class="formrow">
+      <label class="meta"><input type="checkbox" id="mq-all"> select all</label>
+      <span class="meta" id="mq-selcount">0 selected</span>
+      <select id="mq-bulk-reason"><option value="">no removal reason</option></select>
+      <button class="mini ok" data-bulk="approve">Approve selected</button>
+      <button class="mini bad" data-bulk="remove">Remove selected</button>
+      <button class="mini bad" data-bulk="spam">Spam selected</button>
+      <button class="mini warn" data-bulk="lock">Lock selected</button>
+      <button class="mini warn" data-bulk="unlock">Unlock selected</button>
+      <button class="mini" data-bulk="ignore_reports">Ignore reports</button>
+    </div>
+  </div>
   <div id="mq"></div>
 </section>
 <section id="tab-modmail">
@@ -1050,6 +1089,8 @@ let REASONS=[], FLAIRS=[];
 async function loadMeta(){
   try{const r=await api("/api/removalreasons"); if(r.ok) REASONS=r.items||[];}catch(e){}
   try{const f=await api("/api/flairs"); if(f.ok) FLAIRS=f.items||[];}catch(e){}
+  const br=document.getElementById("mq-bulk-reason");
+  if(br){br.textContent=""; const o0=el("option","","no removal reason"); o0.value=""; br.appendChild(o0); REASONS.forEach(r=>{const o=el("option","",r.title||r.id); o.value=r.id; br.appendChild(o);});}
 }
 
 // ---- mod queue
@@ -1059,6 +1100,7 @@ function renderMQ(d){
   if(!d.ok)return;
   d.items.forEach(it=>{
     const c=el("div","card");
+    const cbl=el("label","meta"); const cb=el("input"); cb.type="checkbox"; cb.className="mq-cb"; cb.value=it.id; cb.style.marginRight="4px"; cbl.appendChild(cb); cbl.appendChild(document.createTextNode("select")); c.appendChild(cbl);
     c.appendChild(el("h3","",(it.kind==="t1"?"[comment] ":"[post] ")+(it.title||"(no title)")));
     c.appendChild(el("div","meta","u/"+it.author+" · "+ago(it.created_utc)+" · score "+it.score+(it.num_comments!=null?" · "+it.num_comments+" comments":"")+(it.locked?" · locked":"")+(it.removed_by_category?" · removed: "+it.removed_by_category:"")));
     const adminRemoved = it.removed_by_category==="reddit" || /Removed by Reddit/.test(it.title||"") || /Removed by Reddit/.test(it.body||"");
@@ -1099,9 +1141,24 @@ function renderMQ(d){
     if(it.permalink){const a=el("a","","open on Reddit"); a.href=it.permalink; a.target="_blank"; a.rel="noopener"; const w=el("div","meta"); w.appendChild(a); c.appendChild(w);}
     box.appendChild(c);
   });
+  syncSel();
 }
 async function loadMQ(){document.getElementById("mq-status").textContent="loading…"; try{renderMQ(await api("/api/modqueue"));}catch(e){document.getElementById("mq-status").textContent="error: "+e.message;}}
 document.getElementById("mq-reload").onclick=loadMQ;
+function selIds(){return Array.from(document.querySelectorAll("#mq .mq-cb:checked")).map(x=>x.value);}
+function syncSel(){const boxes=document.querySelectorAll("#mq .mq-cb"); const n=selIds().length; const sc=document.getElementById("mq-selcount"); if(sc)sc.textContent=n+" selected"; const all=document.getElementById("mq-all"); if(all){all.checked=boxes.length>0&&n===boxes.length; all.indeterminate=n>0&&n<boxes.length;}}
+document.getElementById("mq").addEventListener("change",e=>{if(e.target.classList.contains("mq-cb"))syncSel();});
+document.getElementById("mq-all").onchange=e=>{document.querySelectorAll("#mq .mq-cb").forEach(b=>{b.checked=e.target.checked;}); syncSel();};
+document.querySelectorAll("[data-bulk]").forEach(b=>b.onclick=async()=>{
+  const ids=selIds(); if(!ids.length){alert("select at least one item first");return;}
+  const action=b.dataset.bulk;
+  if(!confirm(action+" "+ids.length+" selected item(s)?"))return;
+  const body={ids:ids, action:action};
+  if(action==="remove"){const rs=document.getElementById("mq-bulk-reason"); if(rs&&rs.value) body.reason_id=rs.value;}
+  b.disabled=true;
+  try{const r=await post("/api/moderate/bulk", body); alert("bulk "+action+": "+r.succeeded+" ok, "+r.failed+" failed"); loadMQ();}catch(e){alert("bulk failed: "+e.message);}
+  b.disabled=false;
+});
 
 // ---- modmail
 let mmCur=null;
