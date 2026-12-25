@@ -1341,6 +1341,11 @@ function renderMQ(d){
   const box=document.getElementById("mq"); box.textContent="";
   document.getElementById("mq-status").textContent=d.ok?(d.items.length+" item(s) in mod queue"+(d.admin_removed?" · "+d.admin_removed+" removed by Reddit admins (shown — approve may return HTTP 500)":"")):("error: "+d.error);
   if(!d.ok)return;
+  if(!(d.items||[]).length){
+    const emptyCard=el("div","card");
+    emptyCard.appendChild(el("div","meta","Nothing in the mod queue."));
+    box.appendChild(emptyCard); syncSel(); return;
+  }
   d.items.forEach(it=>{
     const c=el("div","card");
     const cbl=el("label","meta"); const cb=el("input"); cb.type="checkbox"; cb.className="mq-cb"; cb.value=it.id; cb.style.marginRight="4px"; cbl.appendChild(cb); cbl.appendChild(document.createTextNode("select")); c.appendChild(cbl);
@@ -1553,17 +1558,7 @@ document.getElementById("sync-now").onclick=async()=>{await post("/api/sync",{})
 async function loadSub(){
   try{const d=await api("/api/subinfo");
     document.getElementById("sub-info").textContent="r/"+d.subreddit+" — "+d.title+" · "+(d.subscribers||0).toLocaleString()+" subscribers";
-  <div class="card"><h3>Rules</h3>
-    <div class="formrow">
-      <input id="rule-short" placeholder="short name (rule title)">
-      <select id="rule-kind"><option value="all">all</option><option value="link">link</option><option value="comment">comment</option></select>
-      <input id="rule-viol" placeholder="violation reason (report menu)">
-      <input id="rule-desc" placeholder="description" style="flex:1;min-width:220px">
-      <button class="primary" id="rule-add">Add rule</button>
-      <span class="msg" id="rule-msg"></span>
-    </div>
-    <div id="sub-rules"></div>
-  </div>    const md=document.getElementById("sub-mods"); md.textContent="";
+    const md=document.getElementById("sub-mods"); md.textContent="";
     (d.moderators||[]).forEach(n=>{
       const row=el("div","meta"); row.appendChild(el("span","",n+" "));
       const b=el("button","mini","Remove");
