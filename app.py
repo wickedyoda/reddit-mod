@@ -626,10 +626,20 @@ def healthz():
 # --------------------------------------------------------------------------- routes: api
 @app.get("/")
 @login_required()
-def index():
+def _render_page(tab: str = "modqueue"):
     html = HTML.replace("__SUB__", SUBREDDIT).replace("__USER__", g.user["username"]).replace("__ROLE__", g.user["role"])
-    html = html.replace("__ADMIN__", "1" if g.user["role"] == "admin" else "0")
+    html = html.replace("__ADMIN__", "1" if g.user["role"] == "admin" else "0").replace("__TAB__", tab)
     return Response(html, mimetype="text/html")
+
+
+def index():
+    return _render_page("modqueue")
+
+
+@app.get("/users")
+@login_required()
+def users_page():
+    return _render_page("users")
 
 
 @app.get("/api/status")
@@ -1071,7 +1081,7 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
 </section>
 </main>
 <script>
-const SUB="__SUB__", ROLE="__ROLE__", ADMIN="__ADMIN__"==="1";
+const SUB="__SUB__", ROLE="__ROLE__", ADMIN="__ADMIN__"==="1", INITIAL_TAB="__TAB__";
 function el(t,c,txt){const n=document.createElement(t); if(c)n.className=c; if(txt!==undefined)n.textContent=txt; return n;}
 function ago(ts){if(!ts)return"";const s=Math.floor(Date.now()/1000-ts); if(s<60)return s+"s ago"; if(s<3600)return Math.floor(s/60)+"m ago"; if(s<86400)return Math.floor(s/3600)+"h ago"; return Math.floor(s/86400)+"d ago";}
 const tabs=["modqueue","modmail","modlog","users","sync","sub"];
@@ -1286,6 +1296,7 @@ document.getElementById("mi-send").onclick=async()=>{
 };
 
 if(!ADMIN) document.getElementById("nav-users").textContent="Users (admin only)";
+if(INITIAL_TAB && INITIAL_TAB!=="modqueue"){const tb=document.querySelector('nav button[data-tab="'+INITIAL_TAB+'"]'); if(tb) tb.click();}
 loadMeta().then(()=>loadMQ()); loadSync();
 setInterval(()=>{if(document.getElementById("tab-modqueue").classList.contains("on"))loadMQ(); if(document.getElementById("tab-sync").classList.contains("on"))loadSync();},30000);
 </script></body></html>"""
