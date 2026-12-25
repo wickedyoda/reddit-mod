@@ -6,6 +6,7 @@ Runs the sync loop in a background thread.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import secrets as pysecrets
 import sqlite3
@@ -205,6 +206,7 @@ def log_action(action: str, detail: str, ok: bool) -> None:
     }
     ACTION_LOG.appendleft(entry)
     audit_append(entry)
+    print(f"{entry['at']} [audit] {entry['user']} {entry['action']} {entry['detail']} ok={entry['ok']}", flush=True)
 
 
 # --------------------------------------------------------------------------- sync loop
@@ -574,19 +576,55 @@ def modmail_thread(cid: str) -> dict:
     msgs.sort(key=lambda x: x.get("date") or 0)
     return {
         "ok": True,
-        "conversation": {"id": conv.get("id"), "subject": conv.get("subject") or ""},
+        "conversation": {
+            "id": conv.get("id"),
+            "subject": conv.get("subject") or "",
+            "state": conv.get("state") or "new",
+            "isHighlighted": as_bool(conv.get("isHighlighted")),
+            "numMessages": int(conv.get("numMessages") or 0),
+        },
         "messages": msgs,
     }
 
 
-def modmail_reply(cid: str, body: str) -> dict:
+def modmail_reply(cid: str, body: str, internal: bool = False, author_hidden: bool = False) -> dict:
     body = (body or "").strip()
     if not body:
         return {"ok": False, "error": "empty body"}
-    st, res = rpost(f"/api/mod/conversations/{cid}", {"body": body, "isAuthorHidden": "false", "api_type": "json"})
+    form = {
+        "body": body,
+        "isAuthorHidden": "true" if author_hidden else "false",
+        "isInternal": "true" if internal else "false",
+        "api_type": "json",
+    }
+    st, res = rpost(f"/api/mod/conversations/{cid}", form)
     errors = post_errors(res)
     ok = st in (200, 201) and not errors
-    log_action("modmail:reply", cid[:40], ok)
+    log_action("modmail:reply", cid[:40] + (" internal" if internal else "") + (" hidden" if author_hidden else ""), ok)
+    return {"ok": ok, "status": st, "errors": errors, "result": res if not ok else None}
+
+
+MODMAIL_ACTIONS = ("archive", "unarchive", "highlight", "unhighlight", "mute", "unmute", "read", "unread")
+
+
+def modmail_action(cid: str, action: str, days: int = 3) -> dict:
+    if action not in MODMAIL_ACTIONS:
+        return {"ok": False, "error": f"unknown action {action!r}"}
+    if action in ("archive", "unarchive", "highlight", "mute", "unmute"):
+        if action == "mute":
+            d = int(days) if days in (3, 7, 28) else 3
+            st, res = rpost(f"/api/mod/conversations/{cid}/mute?num_hours={d * 24}", {})
+        else:
+            st, res = rpost(f"/api/mod/conversations/{cid}/{action}", {})
+    elif action == "unhighlight":
+        st, res = reddit_api.http_json(f"https://oauth.reddit.com/api/mod/conversations/{cid}/highlight", method="DELETE")
+    elif action in ("read", "unread"):
+        st, res = rpost(f"/api/mod/conversations/{action}", {"conversationIds": cid})
+    else:
+        return {"ok": False, "error": "unhandled action"}
+    errors = post_errors(res)
+    ok = st in (200, 201, 204) and not errors
+    log_action("modmail:" + action, cid[:40], ok)
     return {"ok": ok, "status": st, "errors": errors, "result": res if not ok else None}
 
 
@@ -609,6 +647,20 @@ def sub_info() -> dict:
         "moderators_detail": moddetail,
         "rules": rulelist,
     }
+
+
+@app.after_request
+def _log_request(resp):
+    try:
+        u = getattr(g, "user", None)
+        uname = (u or {}).get("username", "-") if isinstance(u, dict) else "-"
+        print(
+            f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} [http] {request.remote_addr} {uname} {request.method} {request.path} -> {resp.status_code}",
+            flush=True,
+        )
+    except Exception:  # noqa: BLE001
+        pass
+    return resp
 
 
 # --------------------------------------------------------------------------- routes: auth
@@ -1001,7 +1053,20 @@ def api_modmail_thread(cid):
 @login_required()
 def api_modmail_reply(cid):
     body = request.get_json(silent=True) or {}
-    return jsonify(modmail_reply(cid, str(body.get("body", ""))))
+    return jsonify(
+        modmail_reply(cid, str(body.get("body", "")), bool(body.get("internal")), bool(body.get("author_hidden")))
+    )
+
+
+@app.post("/api/modmail/<cid>/action")
+@login_required()
+def api_modmail_action(cid):
+    body = request.get_json(silent=True) or {}
+    try:
+        days = int(body.get("days", 3) or 3)
+    except (TypeError, ValueError):
+        days = 3
+    return jsonify(modmail_action(cid, str(body.get("action", "")), days))
 
 
 @app.get("/api/subinfo")
@@ -1433,17 +1498,37 @@ async function openThread(cid){
     const d=await api("/api/modmail/"+cid);
     t.textContent="";
     if(!d.ok){t.textContent="error: "+d.error;return;}
-    const card=el("div","card"); card.appendChild(el("h3","",(d.conversation&&d.conversation.subject)||cid));
+    const conv=d.conversation||{};
+    const card=el("div","card"); card.appendChild(el("h3","",conv.subject||cid));
+    card.appendChild(el("div","meta","state: "+(conv.state||"new")+(conv.isHighlighted?" · highlighted":"")));
+    const bar=el("div","btns");
+    function act(action,label,cls,extra){const b=el("button","mini "+(cls||""),label); b.onclick=async()=>{b.disabled=true; try{const r=await post("/api/modmail/"+cid+"/action",Object.assign({action:action},extra||{})); if(!r.ok)alert("failed: "+JSON.stringify(r.errors||r)); else openThread(cid);}catch(e){alert(e.message);} b.disabled=false;}; return b;}
+    bar.appendChild(act(conv.state==="archived"?"unarchive":"archive", conv.state==="archived"?"Unarchive":"Archive","warn"));
+    bar.appendChild(act(conv.isHighlighted?"unhighlight":"highlight", conv.isHighlighted?"Unhighlight":"Highlight","warn"));
+    bar.appendChild(act("mute","Mute 3d","bad",{days:3}));
+    bar.appendChild(act("mute","Mute 7d","bad",{days:7}));
+    bar.appendChild(act("mute","Mute 28d","bad",{days:28}));
+    bar.appendChild(act("unmute","Unmute",""));
+    bar.appendChild(act("read","Mark read",""));
+    bar.appendChild(act("unread","Mark unread",""));
+    card.appendChild(bar);
     d.messages.forEach(m=>{
       const c=el("div","card");
       c.appendChild(el("div","meta",(m.author||"?")+" · "+new Date((m.date||0)).toLocaleString()+(m.isInternal?" · internal":"")));
       c.appendChild(el("div","body",m.body));
       card.appendChild(c);
     });
-    const ta=el("textarea"); ta.placeholder="Reply as the mod team…";
+    const ta=el("textarea"); ta.placeholder="Reply to the conversation…";
+    const opt=el("div","formrow");
+    const cbI=el("input"); cbI.type="checkbox"; cbI.id="mm-internal";
+    const lbI=el("label","meta"); lbI.appendChild(cbI); lbI.appendChild(document.createTextNode(" internal mod note (hidden from user)"));
+    const cbH=el("input"); cbH.type="checkbox"; cbH.id="mm-hidden";
+    const lbH=el("label","meta"); lbH.appendChild(cbH); lbH.appendChild(document.createTextNode(" hide my username (reply as subreddit)"));
+    opt.appendChild(lbI); opt.appendChild(lbH);
     const btn=el("button","primary","Send reply"); const msg=el("span","msg");
-    btn.onclick=async()=>{btn.disabled=true; try{const r=await post("/api/modmail/"+cid+"/reply",{body:ta.value}); if(r.ok){msg.className="msg ok"; msg.textContent="sent"; ta.value=""; setTimeout(()=>openThread(cid),700);} else {msg.className="msg err"; msg.textContent="failed: "+JSON.stringify(r.errors||r);} }catch(e){msg.className="msg err"; msg.textContent=e.message;} btn.disabled=false;};
-    card.appendChild(ta); const row=el("div","formrow"); row.appendChild(btn); row.appendChild(msg); card.appendChild(row);
+    btn.onclick=async()=>{btn.disabled=true; try{const r=await post("/api/modmail/"+cid+"/reply",{body:ta.value,internal:cbI.checked,author_hidden:cbH.checked}); if(r.ok){msg.className="msg ok"; msg.textContent="sent"; ta.value=""; setTimeout(()=>openThread(cid),700);} else {msg.className="msg err"; msg.textContent="failed: "+JSON.stringify(r.errors||r);} }catch(e){msg.className="msg err"; msg.textContent=e.message;} btn.disabled=false;};
+    card.appendChild(ta); card.appendChild(opt);
+    const row=el("div","formrow"); row.appendChild(btn); row.appendChild(msg); card.appendChild(row);
     t.appendChild(card);
   }catch(e){t.textContent="error: "+e.message;}
 }
@@ -1585,6 +1670,8 @@ setInterval(()=>{if(document.getElementById("tab-modqueue").classList.contains("
 
 
 def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    print(f"reddit-mod console starting: r/{SUBREDDIT} db={DB_PATH} audit={AUDIT_FILE} idle={IDLE_TIMEOUT}s trust_proxy={TRUST_PROXY}", flush=True)
     load_audit_log()
     loop.start()
     try:
