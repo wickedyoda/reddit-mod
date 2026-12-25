@@ -33,7 +33,7 @@ def log(logbuf, msg: str) -> None:
 def github_files():
     url = f"https://api.github.com/repos/{REPO}/contents/{EXPORT_DIR}?ref={BRANCH}"
     req = urllib.request.Request(url, headers={"User-Agent": "glinet-wiki-bot", "Accept": "application/vnd.github+json"})
-    with urllib.request.urlopen(req, timeout=30) as r:
+    with urllib.request.urlopen(req, timeout=30) as r:  # nosec B310
         listing = json.load(r)
     files = [e for e in listing if e.get("type") == "file" and e["name"].endswith(".md") and e["name"] not in SKIP]
     return sorted(files, key=lambda e: e["name"])
@@ -41,7 +41,7 @@ def github_files():
 
 def github_text(url: str) -> str:
     req = urllib.request.Request(url, headers={"User-Agent": "glinet-wiki-bot"})
-    with urllib.request.urlopen(req, timeout=30) as r:
+    with urllib.request.urlopen(req, timeout=30) as r:  # nosec B310
         return r.read().decode("utf-8")
 
 

@@ -1,0 +1,6 @@
+# CVE-2025-47273 (setuptools < 78.1.1, path traversal in PackageIndex)
+# The official python:3.15-alpine image ships an SBOM attestation that lists the base
+# layer's setuptools 70.3.0. Our Dockerfile uninstalls setuptools from the runtime image
+# (`pip uninstall -y setuptools`; verified with `pip list`), so this finding is an
+# artifact of the base image's SBOM, not a package present in the final image.
+CVE-2025-47273

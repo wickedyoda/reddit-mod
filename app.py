@@ -1798,9 +1798,9 @@ def main():
     try:
         from waitress import serve
 
-        serve(app, host="0.0.0.0", port=PORT, threads=8)
+        serve(app, host="0.0.0.0", port=PORT, threads=8)  # nosec B104
     except ImportError:
-        app.run(host="0.0.0.0", port=PORT, threaded=True)
+        app.run(host="0.0.0.0", port=PORT, threaded=True)  # nosec B104
 
 
 if __name__ == "__main__":

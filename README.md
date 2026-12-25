@@ -125,3 +125,17 @@ Everything goes to the container log (`docker logs -f reddit-mod`):
 ## Mobile
 
 Responsive layout for phones (≤760 px): stacked modmail thread/list and profile panel, full-width form fields, wrapping nav/buttons, scrollable tables, and long strings (sync status, message bodies) wrap instead of overflowing.
+
+## Security checks (run on every PR, required before merge; build-image waits for all of them)
+
+- `verify` — pip install, py_compile, pip check
+- `gitleaks` — secret scan (full history)
+- `pip-audit` — known CVEs in requirements.txt
+- `bandit` — Python static security analysis (medium+ severity)
+- `hadolint` — Dockerfile lint
+- `trivy-fs` — filesystem scan: dependency CVEs, secrets, Dockerfile misconfig (SARIF uploaded)
+- `CodeQL` — GitHub code scanning (security-extended)
+- `build-image` (main only) — waits for every check-run on the commit, builds the image, Trivy image scan (HIGH/CRITICAL fail, SARIF uploaded), pushes GHCR
+
+Dependabot (weekly): pip, docker, docker-compose and github-actions ecosystems, grouped PRs.
+`.trivyignore` documents the single accepted base-image SBOM artifact (CVE-2025-47273; setuptools is uninstalled from the runtime image).
