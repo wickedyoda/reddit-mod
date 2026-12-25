@@ -12,6 +12,7 @@ import secrets as pysecrets
 import sqlite3
 import threading
 import time
+import urllib.parse
 from collections import deque
 from functools import wraps
 from pathlib import Path
@@ -1043,6 +1044,59 @@ def api_modmail():
     return jsonify(modmail_list())
 
 
+@app.get("/api/user/<name>")
+@login_required()
+def api_user(name):
+    uname = name.strip().lstrip("u/")
+    if not uname or "/" in uname or len(uname) > 64:
+        return jsonify({"ok": False, "error": "invalid username"}), 400
+    q = urllib.parse.quote(uname)
+    st, about = rget(f"/user/{q}/about?raw_json=1")
+    if st != 200:
+        return jsonify({"ok": False, "status": st, "error": f"profile lookup failed (HTTP {st})"})
+    ad = (about.get("data") or {}) if isinstance(about, dict) else {}
+    prof = ad.get("subreddit") or {}
+    user = {
+        "name": ad.get("name") or uname,
+        "created_utc": ad.get("created_utc"),
+        "link_karma": ad.get("link_karma"),
+        "comment_karma": ad.get("comment_karma"),
+        "total_karma": ad.get("total_karma"),
+        "is_mod": bool(ad.get("is_mod")),
+        "is_employee": bool(ad.get("is_employee")),
+        "hide_from_robots": bool(ad.get("hide_from_robots")),
+        "profile_title": (prof.get("title") or "") if isinstance(prof, dict) else "",
+        "profile_description": (prof.get("public_description") or "") if isinstance(prof, dict) else "",
+    }
+    posts = []
+    stp, pj = rget(f"/user/{q}/submitted?limit=5&sort=new&raw_json=1")
+    if stp == 200 and isinstance(pj, dict):
+        for ch in (pj.get("data") or {}).get("children") or []:
+            d = ch.get("data") or {}
+            posts.append({
+                "title": d.get("title") or "",
+                "subreddit": d.get("subreddit") or "",
+                "permalink": "https://www.reddit.com" + (d.get("permalink") or ""),
+                "created_utc": d.get("created_utc"),
+                "score": d.get("score"),
+                "num_comments": d.get("num_comments"),
+            })
+    comments = []
+    stc, cj = rget(f"/user/{q}/comments?limit=5&sort=new&raw_json=1")
+    if stc == 200 and isinstance(cj, dict):
+        for ch in (cj.get("data") or {}).get("children") or []:
+            d = ch.get("data") or {}
+            comments.append({
+                "body": (d.get("body") or "")[:220],
+                "subreddit": d.get("subreddit") or "",
+                "permalink": "https://www.reddit.com" + (d.get("permalink") or ""),
+                "created_utc": d.get("created_utc"),
+                "score": d.get("score"),
+            })
+    perms = sub_mod_perms(uname)
+    return jsonify({"ok": True, "user": user, "posts": posts, "comments": comments, "mod_perms": perms or []})
+
+
 @app.get("/api/modmail/<cid>")
 @login_required()
 def api_modmail_thread(cid):
@@ -1309,8 +1363,11 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
 </section>
 <section id="tab-modmail">
   <div class="row"><div id="mm-status" class="meta">loading…</div><button class="primary" id="mm-reload">Reload</button></div>
-  <div id="mm-thread"></div>
-  <div id="mm-list"></div>
+  <div id="mm-body" style="display:flex;gap:12px;align-items:flex-start">
+    <div id="mm-thread" style="flex:1;min-width:0"></div>
+    <div id="mm-list" style="flex:1;min-width:0"></div>
+    <div id="user-panel" class="card" style="display:none;width:340px;min-width:260px"></div>
+  </div>
 </section>
 <section id="tab-modlog">
   <div class="row"><div class="meta" id="ml-status">loading…</div></div>
@@ -1518,7 +1575,12 @@ async function openThread(cid){
     card.appendChild(bar);
     d.messages.forEach(m=>{
       const c=el("div","card");
-      c.appendChild(el("div","meta",(m.author||"?")+" · "+new Date((m.date||0)).toLocaleString()+(m.isInternal?" · internal":"")));
+      const mmeta=el("div","meta");
+      const mau=el("a","",m.author||"?"); mau.href="#"; mau.title="load u/"+m.author+" profile";
+      mau.onclick=(ev)=>{ev.preventDefault(); loadUserPanel(m.author);};
+      mmeta.appendChild(mau);
+      mmeta.appendChild(document.createTextNode(" · "+new Date((m.date||0)).toLocaleString()+(m.isInternal?" · internal":"")));
+      c.appendChild(mmeta);
       c.appendChild(el("div","body",m.body));
       card.appendChild(c);
     });
@@ -1535,6 +1597,36 @@ async function openThread(cid){
     const row=el("div","formrow"); row.appendChild(btn); row.appendChild(msg); card.appendChild(row);
     t.appendChild(card);
   }catch(e){t.textContent="error: "+e.message;}
+}
+
+// ---- user profile side panel (modmail)
+async function loadUserPanel(name){
+  const p=document.getElementById("user-panel");
+  if(!name||name==="[deleted]"){p.style.display=""; p.textContent="deleted user"; return;}
+  p.style.display=""; p.textContent="loading u/"+name+"…";
+  try{
+    const d=await api("/api/user/"+encodeURIComponent(name));
+    p.textContent="";
+    if(!d.ok){p.textContent="error: "+(d.error||"lookup failed"); return;}
+    const u=d.user||{};
+    const head=el("div","row");
+    head.appendChild(el("h3","","u/"+(u.name||name)));
+    const closeB=el("button","mini","Collapse"); closeB.onclick=()=>{p.style.display="none"; p.textContent="";}; head.appendChild(closeB);
+    p.appendChild(head);
+    if(u.created_utc){const days=Math.floor((Date.now()/1000-u.created_utc)/86400); p.appendChild(el("div","meta","account age: "+days+" days ("+new Date(u.created_utc*1000).toLocaleDateString()+")"));}
+    p.appendChild(el("div","meta","karma: "+(u.total_karma!=null?u.total_karma:"?")+" · posts "+(u.link_karma||0)+" · comments "+(u.comment_karma||0)));
+    if(u.is_employee) p.appendChild(el("div","meta","Reddit admin"));
+    if(d.mod_perms && d.mod_perms.length) p.appendChild(el("div","meta","r/"+SUB+" mod: "+d.mod_perms.join(", ")));
+    else p.appendChild(el("div","meta","not a moderator of r/"+SUB));
+    if(u.profile_title) p.appendChild(el("div","meta","profile: "+u.profile_title));
+    const prof=el("a","mini","open Reddit profile"); prof.href="https://www.reddit.com/user/"+encodeURIComponent(u.name||name); prof.target="_blank"; prof.rel="noopener"; p.appendChild(prof);
+    p.appendChild(el("div","meta","recent posts"));
+    (d.posts||[]).forEach(x=>{const a=el("a","mini",(x.title||"(untitled)").slice(0,60)); a.href=x.permalink; a.target="_blank"; a.rel="noopener"; a.title="r/"+x.subreddit+" · score "+x.score; const w=el("div"); w.appendChild(a); p.appendChild(w);});
+    if(!(d.posts||[]).length) p.appendChild(el("div","meta","(none)"));
+    p.appendChild(el("div","meta","recent comments"));
+    (d.comments||[]).forEach(x=>{const a=el("a","mini",(x.body||"").slice(0,70)); a.href=x.permalink; a.target="_blank"; a.rel="noopener"; a.title="r/"+x.subreddit+" · score "+x.score; const w=el("div"); w.appendChild(a); p.appendChild(w);});
+    if(!(d.comments||[]).length) p.appendChild(el("div","meta","(none)"));
+  }catch(e){p.textContent="error: "+e.message;}
 }
 
 // ---- mod log
