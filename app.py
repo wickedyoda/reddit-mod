@@ -28,6 +28,7 @@ DB_PATH = os.environ.get("CONSOLE_DB", "/data/console.db")
 SECRET_FILE = Path(os.environ.get("SESSION_SECRET_FILE", "/data/session_secret"))
 BOOT_AUTH_FILE = Path(os.environ.get("WEBGUI_AUTH_FILE", "/run/secrets/webgui_auth"))
 
+AUDIT_FILE = Path(os.environ.get("AUDIT_LOG", "/data/audit.log"))
 SYNC_LOG: deque = deque(maxlen=300)
 LAST_SYNC: dict | None = None
 SYNC_RUNNING = False
@@ -135,16 +136,49 @@ def login_required(admin: bool = False):
     return deco
 
 
+AUDIT_LOCK = threading.Lock()
+
+
+def _audit_user() -> str:
+    try:
+        return (g.get("user") or {}).get("username") or "system"
+    except Exception:
+        return "system"
+
+
+def audit_append(entry: dict) -> None:
+    try:
+        AUDIT_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with AUDIT_LOCK, AUDIT_FILE.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception as exc:  # noqa: BLE001
+        print(f"audit log write failed: {type(exc).__name__}", flush=True)
+
+
+def load_audit_log() -> None:
+    try:
+        if not AUDIT_FILE.exists():
+            return
+        lines = AUDIT_FILE.read_text(encoding="utf-8", errors="replace").splitlines()[-200:]
+        for line in reversed(lines):
+            try:
+                ACTION_LOG.appendleft(json.loads(line))
+            except Exception:
+                continue
+    except Exception as exc:  # noqa: BLE001
+        print(f"audit log read failed: {type(exc).__name__}", flush=True)
+
+
 def log_action(action: str, detail: str, ok: bool) -> None:
-    ACTION_LOG.appendleft(
-        {
-            "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "user": (g.get("user") or {}).get("username", "?"),
-            "action": action,
-            "detail": detail,
-            "ok": ok,
-        }
-    )
+    entry = {
+        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "user": _audit_user(),
+        "action": action,
+        "detail": detail,
+        "ok": ok,
+    }
+    ACTION_LOG.appendleft(entry)
+    audit_append(entry)
 
 
 # --------------------------------------------------------------------------- sync loop
@@ -171,10 +205,12 @@ class SyncLoop(threading.Thread):
         try:
             s = wiki_sync.sync_once(SYNC_LOG)
             LAST_SYNC = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "ok": s.get("failed", 1) == 0, "summary": s}
+            log_action("wiki:sync", json.dumps(s), s.get("failed", 1) == 0)
         except Exception as exc:  # noqa: BLE001
             wiki_sync.log(SYNC_LOG, f"sync cycle failed: {type(exc).__name__}")
             print("sync cycle exception:", repr(exc), flush=True)
             LAST_SYNC = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "ok": False, "error": "sync failed — see container log"}
+            log_action("wiki:sync", type(exc).__name__, False)
         finally:
             SYNC_RUNNING = False
             self._lock.release()
@@ -616,6 +652,51 @@ def api_status():
     )
 
 
+@app.get("/api/logs")
+@login_required()
+def api_logs():
+    try:
+        limit = min(int(request.args.get("limit", "200") or 200), 2000)
+    except ValueError:
+        limit = 200
+    return jsonify({"ok": True, "items": list(ACTION_LOG)[:limit]})
+
+
+@app.get("/api/logs/export")
+@login_required()
+def api_logs_export():
+    fmt = (request.args.get("format") or "jsonl").lower()
+    try:
+        limit = min(int(request.args.get("limit", "1000") or 1000), 5000)
+    except ValueError:
+        limit = 1000
+    items = list(ACTION_LOG)[:limit]
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+    if fmt == "md":
+        lines = [
+            "# r/glinet mod console log",
+            "",
+            f"Exported {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} · {len(items)} entries",
+            "",
+            "| time | user | action | detail | ok |",
+            "|---|---|---|---|---|",
+        ]
+        for e in reversed(items):
+            detail = str(e.get("detail", "")).replace("|", "\\|").replace("\n", " ")[:300]
+            lines.append(f"| {e.get('at', '')} | {e.get('user', '')} | {e.get('action', '')} | {detail} | {'yes' if e.get('ok') else 'no'} |")
+        return Response(
+            "\n".join(lines) + "\n",
+            mimetype="text/markdown",
+            headers={"Content-Disposition": f'attachment; filename="reddit-mod-log-{stamp}.md"'},
+        )
+    body = "\n".join(json.dumps(e, ensure_ascii=False) for e in reversed(items)) + "\n"
+    return Response(
+        body,
+        mimetype="application/x-ndjson",
+        headers={"Content-Disposition": f'attachment; filename="reddit-mod-log-{stamp}.jsonl"'},
+    )
+
+
 @app.post("/api/sync")
 @login_required()
 def api_sync():
@@ -862,6 +943,7 @@ section{display:none}section.on{display:block}
 .btns .bad{background:#6b2230;border-color:#a13a4a}
 .btns .warn{background:#6b4d1f;border-color:#a1782f}
 a{color:#9b8cff}
+a.mini{border:1px solid #34344c;background:#232336;border-radius:5px;padding:3px 9px;font-size:12px;text-decoration:none;display:inline-block}
 pre{background:#0e0e15;border:1px solid #2b2b3d;border-radius:6px;padding:10px;max-height:420px;overflow:auto;font-size:12px;white-space:pre-wrap}
 table{border-collapse:collapse;width:100%;font-size:12px}
 td,th{border-bottom:1px solid #2b2b3d;padding:5px 8px;text-align:left;vertical-align:top}
@@ -920,7 +1002,13 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
     <div class="row"><div id="sync-status" class="meta">loading…</div><button class="primary" id="sync-now">Sync now</button></div>
     <pre id="sync-log"></pre>
   </div>
-  <div class="card"><h3>Recent actions</h3><div id="actions" class="meta">none</div></div>
+  <div class="card"><h3>Recent actions</h3>
+    <div class="formrow">
+      <a class="mini" href="/api/logs/export?format=md" download>Export log (.md)</a>
+      <a class="mini" href="/api/logs/export?format=jsonl" download>Export log (.jsonl)</a>
+      <a class="mini" href="/api/logs?limit=500" target="_blank" rel="noopener">View JSON</a>
+    </div>
+    <div id="actions" class="meta">none</div></div>
 </section>
 <section id="tab-sub">
   <div class="card"><h3>r/glinet</h3><div id="sub-info" class="meta">loading…</div></div>
@@ -1147,6 +1235,7 @@ setInterval(()=>{if(document.getElementById("tab-modqueue").classList.contains("
 
 
 def main():
+    load_audit_log()
     loop.start()
     try:
         from waitress import serve
