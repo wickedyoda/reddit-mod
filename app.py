@@ -301,10 +301,9 @@ def modqueue(limit: int = 50) -> dict:
     admin_removed = 0
     for ch in j.get("data", {}).get("children", []):
         d = ch.get("data", {})
-        if "Removed by Reddit" in ((d.get("body") or "") + " " + (d.get("title") or "")):
-            # Reddit admin removals: approve/remove/spam all return HTTP 500 from Reddit; not actionable.
+        is_admin_removed = "Removed by Reddit" in ((d.get("body") or "") + " " + (d.get("title") or ""))
+        if is_admin_removed:
             admin_removed += 1
-            continue
         reports = []
         for r in (d.get("mod_reports") or []) + (d.get("user_reports") or []):
             if isinstance(r, (list, tuple)) and r:
@@ -323,6 +322,7 @@ def modqueue(limit: int = 50) -> dict:
                 "reports": reports,
                 "locked": bool(d.get("locked")),
                 "removed_by_category": d.get("removed_by_category"),
+                "admin_removed": is_admin_removed,
             }
         )
     return {"ok": True, "items": items, "admin_removed": admin_removed}
@@ -1228,15 +1228,15 @@ async function loadMeta(){
 // ---- mod queue
 function renderMQ(d){
   const box=document.getElementById("mq"); box.textContent="";
-  document.getElementById("mq-status").textContent=d.ok?(d.items.length+" item(s) in mod queue"+(d.admin_removed?" · "+d.admin_removed+" removed by Reddit admins (not actionable — hidden)":"")):("error: "+d.error);
+  document.getElementById("mq-status").textContent=d.ok?(d.items.length+" item(s) in mod queue"+(d.admin_removed?" · "+d.admin_removed+" removed by Reddit admins (shown — approve may return HTTP 500)":"")):("error: "+d.error);
   if(!d.ok)return;
   d.items.forEach(it=>{
     const c=el("div","card");
     const cbl=el("label","meta"); const cb=el("input"); cb.type="checkbox"; cb.className="mq-cb"; cb.value=it.id; cb.style.marginRight="4px"; cbl.appendChild(cb); cbl.appendChild(document.createTextNode("select")); c.appendChild(cbl);
     c.appendChild(el("h3","",(it.kind==="t1"?"[comment] ":"[post] ")+(it.title||"(no title)")));
     c.appendChild(el("div","meta","u/"+it.author+" · "+ago(it.created_utc)+" · score "+it.score+(it.num_comments!=null?" · "+it.num_comments+" comments":"")+(it.locked?" · locked":"")+(it.removed_by_category?" · removed: "+it.removed_by_category:"")));
-    const adminRemoved = it.removed_by_category==="reddit" || /Removed by Reddit/.test(it.title||"") || /Removed by Reddit/.test(it.body||"");
-    if(adminRemoved) c.appendChild(el("div","meta","⚠ removed by Reddit admins — Approve/Spam return HTTP 500 from Reddit; use Remove or leave it in the queue"));
+    const adminRemoved = it.admin_removed || it.removed_by_category==="reddit" || /Removed by Reddit/.test(it.title||"") || /Removed by Reddit/.test(it.body||"");
+    if(adminRemoved) c.appendChild(el("div","meta","⚠ removed by Reddit admins — Reddit may answer HTTP 500 to Approve/Remove/Spam; you can still try"));
     if(it.reports&&it.reports.length){const rep=el("div","meta"); it.reports.forEach(r=>rep.appendChild(el("span","tag r",r))); c.appendChild(rep);}
     if(it.body) c.appendChild(el("div","body",it.body));
     const btns=el("div","btns");
