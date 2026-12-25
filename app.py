@@ -172,8 +172,9 @@ class SyncLoop(threading.Thread):
             s = wiki_sync.sync_once(SYNC_LOG)
             LAST_SYNC = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "ok": s.get("failed", 1) == 0, "summary": s}
         except Exception as exc:  # noqa: BLE001
-            wiki_sync.log(SYNC_LOG, f"sync cycle failed: {exc}")
-            LAST_SYNC = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "ok": False, "error": str(exc)}
+            wiki_sync.log(SYNC_LOG, f"sync cycle failed: {type(exc).__name__}")
+            print("sync cycle exception:", repr(exc), flush=True)
+            LAST_SYNC = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "ok": False, "error": "sync failed — see container log"}
         finally:
             SYNC_RUNNING = False
             self._lock.release()

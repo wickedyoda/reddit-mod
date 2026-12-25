@@ -97,7 +97,8 @@ def sync_once(logbuf=None) -> dict:
                 log(logbuf, f"[fail] {page}: HTTP {st2} {str(res)[:200]}")
         except Exception as exc:  # noqa: BLE001
             failed += 1
-            log(logbuf, f"[error] {page}: {exc}")
+            print(f"github sync error for {page}: {type(exc).__name__}: {exc}", flush=True)
+            log(logbuf, f"[error] {page}: {type(exc).__name__}")
     summary = {"pages": len(files), "updated": changed, "created": created, "unchanged": unchanged, "failed": failed}
     log(logbuf, f"sync done: {changed} updated, {created} created, {unchanged} unchanged, {failed} failed")
     return summary
