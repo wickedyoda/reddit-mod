@@ -14,7 +14,9 @@ Docker container on docker2: `http://10.0.86.12:8088` (LAN) and
 - **User actions** — ban (reason/note/duration/ban message), unban, mute, unmute, approve
   contributor.
 - **Modmail** — recent conversations, thread view, reply.
-- **Mod log** and **Subreddit** info (subscribers, moderators with permissions, rules).
+- **Mod log** and **Subreddit** info (subscribers, moderators with permissions).
+- **Rules** — view and edit the subreddit rules from the GUI: add, update (short name, kind
+  link/comment/all, violation reason, description) and delete.
 - **Moderator management** — invite moderator with permission checkboxes
   (`access, chat_config, chat_operator, config, flair, mail, posts, wiki`) and remove moderator.
 - **Console users** — `/login` cookie session (HTTP basic also accepted on `/api/*`),
@@ -58,7 +60,7 @@ The access token is refreshed automatically (~24 h) and cached in `/data/token.j
 
 `GET /healthz` · `GET /api/status` · `POST /api/sync` · `GET /api/modqueue` ·
 `GET /api/modlog` · `POST /api/moderate` (`approve|remove|spam|lock|unlock|ignore_reports`,
-optional `reason_id` / `mod_note`) · `GET /api/removalreasons` · `GET|POST /api/flairs` ·
+optional `reason_id` / `mod_note`) · `GET /api/removalreasons` · `GET|POST /api/flairs` · `GET /api/rules` · `POST /api/rules/add` · `POST /api/rules/update` · `POST /api/rules/remove` ·
 `POST /api/useraction` (`ban|unban|mute|unmute|approve_user`) · `GET /api/modmail` ·
 `GET /api/modmail/<id>` · `POST /api/modmail/<id>/reply` · `GET /api/subinfo` ·
 `POST /api/moderatorinvite` · `POST /api/moderatorremove` ·
