@@ -100,6 +100,7 @@ server {
 | `PROXY_HOPS` | `1` | number of proxies in front (1 = one nginx) |
 | `COOKIE_SECURE` | `0` | `1` → session cookie `Secure` flag (set when nginx terminates HTTPS) |
 | `COOKIE_SAMESITE` | `Lax` | session cookie SameSite (Lax / Strict / None) |
-| `SESSION_HOURS` | `12` | console login session lifetime |
+| `SESSION_HOURS` | `12` | console login session lifetime (absolute cap) |
+| `IDLE_TIMEOUT` | `3600` | idle logout: sessions expire after this many seconds without a request (1 hour) |
 
 Set `TRUST_PROXY=1` and `COOKIE_SECURE=1` in `.env`, then `docker compose up -d --force-recreate`.
