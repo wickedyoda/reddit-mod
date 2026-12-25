@@ -68,3 +68,38 @@ optional `reason_id` / `mod_note`) · `GET /api/removalreasons` · `GET|POST /ap
 ## Licence
 
 GPL-3.0 — see `LICENSE`.
+
+## Behind an nginx reverse proxy (HTTPS)
+
+The container speaks plain HTTP on `:8080`. To publish it through nginx with a TLS
+certificate, proxy to the published port (`10.0.86.12:8088` or the tailnet IP) and set:
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name console.example.com;
+    # ssl_certificate / ssl_certificate_key ...
+
+    location / {
+        proxy_pass http://10.0.86.12:8088;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Prefix /;   # only for sub-path hosting
+    }
+}
+```
+
+`.env` options for proxy deployments:
+
+| var | default | meaning |
+|---|---|---|
+| `TRUST_PROXY` | `0` | `1` → enable Werkzeug `ProxyFix` (honour `X-Forwarded-For/Proto/Host/Port/Prefix`) |
+| `PROXY_HOPS` | `1` | number of proxies in front (1 = one nginx) |
+| `COOKIE_SECURE` | `0` | `1` → session cookie `Secure` flag (set when nginx terminates HTTPS) |
+| `COOKIE_SAMESITE` | `Lax` | session cookie SameSite (Lax / Strict / None) |
+| `SESSION_HOURS` | `12` | console login session lifetime |
+
+Set `TRUST_PROXY=1` and `COOKIE_SECURE=1` in `.env`, then `docker compose up -d --force-recreate`.
