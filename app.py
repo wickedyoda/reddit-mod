@@ -1,0 +1,1141 @@
+#!/usr/bin/env python3
+"""r/glinet mod console: wiki sync (repo -> Reddit wiki), moderation (queue,
+bans/mutes, modmail, mod log), console users, and a web GUI for it all.
+Runs the sync loop in a background thread.
+"""
+from __future__ import annotations
+
+import json
+import os
+import secrets as pysecrets
+import sqlite3
+import threading
+import time
+from collections import deque
+from functools import wraps
+from pathlib import Path
+
+from flask import Flask, Response, g, jsonify, redirect, render_template_string, request, session
+from werkzeug.security import check_password_hash, generate_password_hash
+
+import reddit_api
+import wiki_sync
+
+SUBREDDIT = reddit_api.SUBREDDIT
+INTERVAL = int(os.environ.get("SYNC_INTERVAL", "900"))
+PORT = int(os.environ.get("PORT", "8080"))
+DB_PATH = os.environ.get("CONSOLE_DB", "/data/console.db")
+SECRET_FILE = Path(os.environ.get("SESSION_SECRET_FILE", "/data/session_secret"))
+BOOT_AUTH_FILE = Path(os.environ.get("WEBGUI_AUTH_FILE", "/run/secrets/webgui_auth"))
+
+SYNC_LOG: deque = deque(maxlen=300)
+LAST_SYNC: dict | None = None
+SYNC_RUNNING = False
+ACTION_LOG: deque = deque(maxlen=200)
+STARTED = time.time()
+
+app = Flask(__name__)
+app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax", PERMANENT_SESSION_LIFETIME=60 * 60 * 12)
+
+
+# --------------------------------------------------------------------------- db / users
+def db() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    return conn
+
+
+def init_db() -> None:
+    conn = db()
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT UNIQUE NOT NULL COLLATE NOCASE,
+            password_hash TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'mod',
+            active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            last_login TEXT
+        )"""
+    )
+    conn.commit()
+    if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0 and BOOT_AUTH_FILE.exists():
+        raw = BOOT_AUTH_FILE.read_text().strip()
+        user, _, pw = raw.partition(":")
+        if user and pw:
+            conn.execute(
+                "INSERT INTO users (username, password_hash, role, active, created_at) VALUES (?,?,?,1,?)",
+                (user, generate_password_hash(pw), "admin", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())),
+            )
+            conn.commit()
+    conn.close()
+
+
+def load_secret() -> str:
+    try:
+        s = SECRET_FILE.read_text().strip()
+        if s:
+            return s
+    except Exception:
+        pass
+    s = pysecrets.token_hex(32)
+    SECRET_FILE.parent.mkdir(parents=True, exist_ok=True)
+    SECRET_FILE.write_text(s)
+    os.chmod(SECRET_FILE, 0o600)
+    return s
+
+
+init_db()
+app.secret_key = load_secret()
+
+
+def user_row(username: str | None = None, uid: int | None = None):
+    conn = db()
+    try:
+        if uid is not None:
+            r = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+        else:
+            r = conn.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+        return dict(r) if r else None
+    finally:
+        conn.close()
+
+
+def current_user():
+    if "uid" in session:
+        u = user_row(uid=session["uid"])
+        if u and u["active"]:
+            return u
+        session.pop("uid", None)
+    auth = request.authorization
+    if auth and auth.username and auth.password:
+        u = user_row(username=auth.username)
+        if u and u["active"] and check_password_hash(u["password_hash"], auth.password):
+            return u
+    return None
+
+
+def login_required(admin: bool = False):
+    def deco(fn):
+        @wraps(fn)
+        def wrapper(*a, **k):
+            u = current_user()
+            if not u:
+                if request.path.startswith("/api/"):
+                    return jsonify({"ok": False, "error": "auth required"}), 401
+                return redirect("/login")
+            if admin and u["role"] != "admin":
+                return jsonify({"ok": False, "error": "admin only"}), 403
+            g.user = u
+            return fn(*a, **k)
+
+        return wrapper
+
+    return deco
+
+
+def log_action(action: str, detail: str, ok: bool) -> None:
+    ACTION_LOG.appendleft(
+        {
+            "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "user": (g.get("user") or {}).get("username", "?"),
+            "action": action,
+            "detail": detail,
+            "ok": ok,
+        }
+    )
+
+
+# --------------------------------------------------------------------------- sync loop
+class SyncLoop(threading.Thread):
+    def __init__(self):
+        super().__init__(daemon=True)
+        self._wake = threading.Event()
+        self._lock = threading.Lock()
+
+    def wake(self):
+        self._wake.set()
+
+    def run(self):
+        while True:
+            self.run_once()
+            self._wake.wait(INTERVAL)
+            self._wake.clear()
+
+    def run_once(self):
+        global SYNC_RUNNING, LAST_SYNC
+        if not self._lock.acquire(blocking=False):
+            return
+        SYNC_RUNNING = True
+        try:
+            s = wiki_sync.sync_once(SYNC_LOG)
+            LAST_SYNC = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "ok": s.get("failed", 1) == 0, "summary": s}
+        except Exception as exc:  # noqa: BLE001
+            wiki_sync.log(SYNC_LOG, f"sync cycle failed: {exc}")
+            LAST_SYNC = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "ok": False, "error": str(exc)}
+        finally:
+            SYNC_RUNNING = False
+            self._lock.release()
+
+
+loop = SyncLoop()
+
+
+# --------------------------------------------------------------------------- reddit helpers
+def rget(path: str):
+    return reddit_api.http_json("https://oauth.reddit.com" + path)
+
+
+def rpost(path: str, form: dict):
+    return reddit_api.http_json("https://oauth.reddit.com" + path, method="POST", form=form)
+
+
+def post_errors(res) -> list:
+    if not isinstance(res, dict):
+        return []
+    j = res.get("json")
+    if isinstance(j, dict):
+        return j.get("errors") or []
+    if isinstance(j, list):
+        return j
+    return []
+
+
+# --------------------------------------------------------------------------- helpers
+def iso_to_epoch(s) -> int:
+    if isinstance(s, (int, float)):
+        return int(s)
+    try:
+        from datetime import datetime, timezone
+
+        return int(datetime.strptime(str(s)[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp())
+    except Exception:
+        return 0
+
+
+def strip_html(s: str) -> str:
+    import re
+
+    s = re.sub(r"<[^>]+>", " ", s or "")
+    for a, b in (("&gt;", ">"), ("&lt;", "<"), ("&amp;", "&"), ("&#x200B;", ""), ("&quot;", '"')):
+        s = s.replace(a, b)
+    return s.strip()
+
+
+def as_bool(v) -> bool:
+    if isinstance(v, bool):
+        return v
+    return str(v).strip().lower() in ("true", "1", "yes")
+
+
+# --------------------------------------------------------------------------- moderation
+def modqueue(limit: int = 50) -> dict:
+    st, j = rget(f"/r/{SUBREDDIT}/about/modqueue?limit={limit}&raw_json=1")
+    if st != 200:
+        return {"ok": False, "status": st, "error": str(j)[:300]}
+    items = []
+    for ch in j.get("data", {}).get("children", []):
+        d = ch.get("data", {})
+        reports = []
+        for r in (d.get("mod_reports") or []) + (d.get("user_reports") or []):
+            if isinstance(r, (list, tuple)) and r:
+                reports.append(f"{r[0]} x{r[1]}" if len(r) > 1 else str(r[0]))
+        items.append(
+            {
+                "kind": ch.get("kind"),
+                "id": d.get("name"),
+                "title": d.get("title") or d.get("link_title") or "",
+                "body": (d.get("body") or "")[:400],
+                "author": d.get("author"),
+                "created_utc": d.get("created_utc"),
+                "score": d.get("score"),
+                "num_comments": d.get("num_comments"),
+                "permalink": "https://www.reddit.com" + (d.get("permalink") or ""),
+                "reports": reports,
+                "locked": bool(d.get("locked")),
+                "removed_by_category": d.get("removed_by_category"),
+            }
+        )
+    return {"ok": True, "items": items}
+
+
+def modlog(limit: int = 30) -> dict:
+    st, j = rget(f"/r/{SUBREDDIT}/about/log?limit={limit}&raw_json=1")
+    if st != 200:
+        return {"ok": False, "status": st, "error": str(j)[:300]}
+    out = []
+    for ch in j.get("data", {}).get("children", []):
+        d = ch.get("data", {})
+        out.append(
+            {
+                "mod": d.get("mod"),
+                "target_author": d.get("target_author") or "",
+                "action": d.get("action"),
+                "created_utc": d.get("created_utc"),
+                "title": d.get("target_title") or "",
+                "body": (d.get("target_body") or "")[:160],
+                "description": d.get("description") or "",
+                "details": d.get("details") or "",
+                "permalink": ("https://www.reddit.com" + d.get("target_permalink")) if d.get("target_permalink") else "",
+            }
+        )
+    return {"ok": True, "items": out}
+
+
+MODERATE_ACTIONS = {
+    "approve": ("/api/approve", {"api_type": "json"}),
+    "remove": ("/api/remove", {"spam": "false", "api_type": "json"}),
+    "spam": ("/api/remove", {"spam": "true", "api_type": "json"}),
+    "lock": ("/api/lock", {"api_type": "json"}),
+    "unlock": ("/api/unlock", {"api_type": "json"}),
+    "ignore_reports": ("/api/ignore_reports", {"api_type": "json"}),
+}
+
+
+def moderate(thing_id: str, action: str, reason_id: str = "", mod_note: str = "") -> dict:
+    if action not in MODERATE_ACTIONS:
+        return {"ok": False, "error": f"unknown action {action!r}"}
+    path, base = MODERATE_ACTIONS[action]
+    form = dict(base)
+    form["id"] = thing_id
+    st, res = rpost(path, form)
+    errors = post_errors(res)
+    ok = st == 200 and not errors
+    reason_ok = None
+    if ok and action == "remove" and (reason_id or mod_note):
+        payload = {"item_ids": [thing_id], "mod_note": mod_note or "", "reason_id": reason_id or None}
+        st2, res2 = rpost("/api/v1/modactions/removal_reasons", {"json": json.dumps(payload)})
+        errors2 = post_errors(res2)
+        reason_ok = st2 == 200 and not errors2
+        if not reason_ok:
+            errors = errors2
+    log_action(f"mod:{action}", thing_id + (f" reason={reason_id[:8]}" if reason_id else ""), ok)
+    out = {"ok": ok, "status": st, "errors": errors}
+    if reason_ok is not None:
+        out["reason_ok"] = reason_ok
+    return out
+
+
+MOD_PERMS = ("access", "chat_config", "chat_operator", "config", "flair", "mail", "posts", "wiki")
+
+
+def perms_string(perms):
+    if perms is None:
+        return "+all"
+    chosen = [p for p in MOD_PERMS if p in perms]
+    omitted = [p for p in MOD_PERMS if p not in perms]
+    return ",".join(["-all"] + ["-" + p for p in omitted] + ["+" + p for p in chosen])
+
+
+def removal_reasons() -> dict:
+    st, j = rget(f"/api/v1/{SUBREDDIT}/removal_reasons")
+    if st != 200 or not isinstance(j, dict):
+        return {"ok": False, "status": st, "error": str(j)[:200]}
+    data = j.get("data") or {}
+    out = [
+        {"id": (v.get("id") if isinstance(v, dict) else None) or k, "title": (v.get("title") if isinstance(v, dict) else "") or "", "message": (v.get("message") if isinstance(v, dict) else "") or ""}
+        for k, v in (data.items() if isinstance(data, dict) else [])
+    ]
+    out.sort(key=lambda x: x["title"].lower())
+    return {"ok": True, "items": out}
+
+
+def link_flairs() -> dict:
+    st, j = rget(f"/r/{SUBREDDIT}/api/link_flair_v2")
+    if st != 200 or not isinstance(j, list):
+        return {"ok": False, "status": st, "error": str(j)[:200]}
+    out = [
+        {"id": f.get("id"), "text": f.get("text") or "", "text_editable": bool(f.get("text_editable")),
+         "background_color": f.get("background_color") or "", "text_color": f.get("text_color") or "",
+         "mod_only": bool(f.get("mod_only"))}
+        for f in j if isinstance(f, dict)
+    ]
+    return {"ok": True, "items": out}
+
+
+def set_flair(link: str, template_id: str, text: str = "") -> dict:
+    if not link.startswith("t3_"):
+        return {"ok": False, "error": "link flair applies to posts (t3_...)"}
+    form = {"link": link, "flair_template_id": template_id}
+    if text:
+        form["text"] = text
+    st, res = rpost(f"/r/{SUBREDDIT}/api/selectflair/", form)
+    errors = post_errors(res)
+    ok = st == 200 and not errors
+    log_action("flair:set", f"{link} -> {template_id[:12]}", ok)
+    return {"ok": ok, "status": st, "errors": errors}
+
+
+def moderator_invite(username: str, perms) -> dict:
+    username = username.strip().lstrip("u/")
+    if not username:
+        return {"ok": False, "error": "username required"}
+    form = {"name": username, "type": "moderator_invite", "permissions": perms_string(perms), "api_type": "json"}
+    st, res = rpost(f"/r/{SUBREDDIT}/api/friend/", form)
+    errors = post_errors(res)
+    ok = st == 200 and not errors
+    log_action("mod:invite", f"{username} ({form['permissions'][:40]})", ok)
+    return {"ok": ok, "status": st, "errors": errors}
+
+
+def moderator_remove(username: str) -> dict:
+    username = username.strip().lstrip("u/")
+    if not username:
+        return {"ok": False, "error": "username required"}
+    form = {"name": username, "type": "moderator", "api_type": "json"}
+    st, res = rpost(f"/r/{SUBREDDIT}/api/unfriend/", form)
+    errors = post_errors(res)
+    ok = st == 200 and not errors
+    log_action("mod:remove", username, ok)
+    return {"ok": ok, "status": st, "errors": errors}
+
+
+def user_action(action: str, username: str, reason: str = "", note: str = "", duration: int = 0, message: str = "") -> dict:
+    username = username.strip().lstrip("u/")
+    if not username:
+        return {"ok": False, "error": "username required"}
+    if action == "ban":
+        form = {"name": username, "type": "banned", "api_type": "json",
+                "ban_reason": reason or "", "note": note or "", "ban_message": message or ""}
+        try:
+            form["duration"] = str(int(duration or 0))
+        except Exception:
+            form["duration"] = "0"
+        path = f"/r/{SUBREDDIT}/api/friend"
+    elif action == "unban":
+        form = {"name": username, "type": "banned", "api_type": "json"}
+        path = f"/r/{SUBREDDIT}/api/unfriend"
+    elif action == "mute":
+        form = {"name": username, "type": "muted", "api_type": "json"}
+        path = f"/r/{SUBREDDIT}/api/friend"
+    elif action == "unmute":
+        form = {"name": username, "type": "muted", "api_type": "json"}
+        path = f"/r/{SUBREDDIT}/api/unfriend"
+    elif action == "approve_user":
+        form = {"name": username, "type": "contributor", "api_type": "json"}
+        path = f"/r/{SUBREDDIT}/api/friend"
+    else:
+        return {"ok": False, "error": f"unknown user action {action!r}"}
+    st, res = rpost(path, form)
+    errors = post_errors(res)
+    ok = st == 200 and not errors
+    log_action(f"user:{action}", username + (f" ({reason})" if reason else ""), ok)
+    return {"ok": ok, "status": st, "errors": errors, "result": res if not ok else None}
+
+
+def modmail_list(limit: int = 25) -> dict:
+    st, j = rget(f"/api/mod/conversations?limit={limit}&sort=recent")
+    if st != 200:
+        return {"ok": False, "status": st, "error": str(j)[:300]}
+    convs = j.get("conversations") or {}
+    out = []
+    for cid, c in convs.items():
+        part = c.get("participant") or {}
+        authors = c.get("authors") or []
+        names = []
+        for a in authors if isinstance(authors, list) else []:
+            if isinstance(a, dict):
+                names.append(a.get("name") or "")
+            else:
+                names.append(str(a))
+        out.append(
+            {
+                "id": cid,
+                "subject": c.get("subject") or "",
+                "authors": ", ".join(n for n in names if n),
+                "participant": part.get("name") if isinstance(part, dict) else str(part or ""),
+                "lastUpdated": iso_to_epoch(c.get("lastUpdated")),
+                "lastUpdatedStr": str(c.get("lastUpdated") or ""),
+                "numMessages": int(c.get("numMessages") or 0),
+                "muted": as_bool(c.get("muted")),
+                "isInternal": as_bool(c.get("isInternal")),
+                "unread": as_bool(c.get("isUnread") or c.get("lastUnread")),
+                "highlighted": as_bool(c.get("isHighlighted") or c.get("highlighted")),
+            }
+        )
+    out.sort(key=lambda x: x.get("lastUpdated") or 0, reverse=True)
+    return {"ok": True, "items": out}
+
+
+def modmail_thread(cid: str) -> dict:
+    st, j = rget(f"/api/mod/conversations/{cid}")
+    if st != 200:
+        return {"ok": False, "status": st, "error": str(j)[:300]}
+    conv = j.get("conversation") or {}
+    msgs = []
+    for m in (j.get("messages") or {}).values():
+        a = m.get("author") or {}
+        author = a.get("name") if isinstance(a, dict) else str(a)
+        body = m.get("bodyMarkdown") or strip_html(m.get("body") or "")
+        msgs.append(
+            {
+                "id": m.get("id"),
+                "author": author or "",
+                "date": iso_to_epoch(m.get("date")),
+                "dateStr": str(m.get("date") or ""),
+                "body": body,
+                "isInternal": as_bool(m.get("isInternal")),
+                "isAuthorHidden": as_bool(m.get("isAuthorHidden") or (isinstance(a, dict) and a.get("isHidden"))),
+            }
+        )
+    msgs.sort(key=lambda x: x.get("date") or 0)
+    return {
+        "ok": True,
+        "conversation": {"id": conv.get("id"), "subject": conv.get("subject") or ""},
+        "messages": msgs,
+    }
+
+
+def modmail_reply(cid: str, body: str) -> dict:
+    body = (body or "").strip()
+    if not body:
+        return {"ok": False, "error": "empty body"}
+    st, res = rpost(f"/api/mod/conversations/{cid}", {"body": body, "isAuthorHidden": "false", "api_type": "json"})
+    errors = post_errors(res)
+    ok = st in (200, 201) and not errors
+    log_action("modmail:reply", cid[:40], ok)
+    return {"ok": ok, "status": st, "errors": errors, "result": res if not ok else None}
+
+
+def sub_info() -> dict:
+    st, about = rget(f"/r/{SUBREDDIT}/about?raw_json=1")
+    st_m, mods = rget(f"/r/{SUBREDDIT}/about/moderators?raw_json=1")
+    st_r, rules = rget(f"/r/{SUBREDDIT}/about/rules?raw_json=1")
+    d = (about.get("data") or {}) if st == 200 else {}
+    modchildren = ((mods.get("data") or {}).get("children") or []) if st_m == 200 else []
+    modlist = [m.get("name") for m in modchildren]
+    moddetail = [{"name": m.get("name"), "permissions": m.get("mod_permissions") or []} for m in modchildren]
+    rulelist = [{"title": r.get("short_name") or r.get("description") or "", "desc": r.get("description") or ""} for r in (rules.get("rules") or [])] if st_r == 200 else []
+    return {
+        "ok": st == 200,
+        "subreddit": d.get("display_name"),
+        "title": d.get("title"),
+        "subscribers": d.get("subscribers"),
+        "public_description": d.get("public_description"),
+        "moderators": modlist,
+        "moderators_detail": moddetail,
+        "rules": rulelist,
+    }
+
+
+# --------------------------------------------------------------------------- routes: auth
+LOGIN_HTML = """<!doctype html><html><head><meta charset="utf-8"><title>Sign in — r/glinet mod console</title>
+<style>body{margin:0;font:14px system-ui,sans-serif;background:#12121a;color:#e6e6ef;display:flex;justify-content:center;align-items:center;height:100vh}
+.card{background:#1a1a26;border:1px solid #2b2b3d;border-radius:10px;padding:24px;width:300px}
+h1{font-size:16px;margin:0 0 14px}input{width:100%;box-sizing:border-box;margin:6px 0;padding:8px;border-radius:6px;border:1px solid #34344c;background:#0e0e15;color:#e6e6ef}
+button{width:100%;margin-top:10px;padding:9px;border:none;border-radius:6px;background:#4b3fa8;color:#fff;cursor:pointer}
+.err{color:#ff8a9b;font-size:12px;margin-top:8px}</style></head>
+<body><form class="card" method="post"><h1>r/glinet mod console</h1>
+<input name="username" placeholder="username" autocomplete="username" autofocus>
+<input name="password" type="password" placeholder="password" autocomplete="current-password">
+<button type="submit">Sign in</button>
+{{ msg }}</form></body></html>"""
+
+
+@app.get("/login")
+def login_page():
+    msg = '<div class="err">Wrong username or password.</div>' if request.args.get("err") else ""
+    return render_template_string(LOGIN_HTML, msg=msg)
+
+
+@app.post("/login")
+def login_post():
+    username = (request.form.get("username") or "").strip()
+    password = request.form.get("password") or ""
+    u = user_row(username=username)
+    if not u or not u["active"] or not check_password_hash(u["password_hash"], password):
+        if username:
+            log_action("console:login", username, False)
+        return redirect("/login?err=1")
+    session.clear()
+    session["uid"] = u["id"]
+    session.permanent = True
+    conn = db()
+    conn.execute("UPDATE users SET last_login=? WHERE id=?", (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), u["id"]))
+    conn.commit()
+    conn.close()
+    log_action("console:login", username, True)
+    return redirect("/")
+
+
+@app.post("/logout")
+def logout():
+    session.clear()
+    return redirect("/login")
+
+
+@app.get("/healthz")
+def healthz():
+    return Response("ok\n", mimetype="text/plain")
+
+
+# --------------------------------------------------------------------------- routes: api
+@app.get("/")
+@login_required()
+def index():
+    html = HTML.replace("__SUB__", SUBREDDIT).replace("__USER__", g.user["username"]).replace("__ROLE__", g.user["role"])
+    html = html.replace("__ADMIN__", "1" if g.user["role"] == "admin" else "0")
+    return Response(html, mimetype="text/html")
+
+
+@app.get("/api/status")
+@login_required()
+def api_status():
+    return jsonify(
+        {
+            "subreddit": SUBREDDIT,
+            "repo": wiki_sync.REPO,
+            "branch": wiki_sync.BRANCH,
+            "interval": INTERVAL,
+            "uptime": int(time.time() - STARTED),
+            "sync_running": SYNC_RUNNING,
+            "last_sync": LAST_SYNC,
+            "log": list(SYNC_LOG)[-120:],
+            "actions": list(ACTION_LOG),
+            "user": g.user["username"],
+            "role": g.user["role"],
+        }
+    )
+
+
+@app.post("/api/sync")
+@login_required()
+def api_sync():
+    loop.wake()
+    log_action("wiki:sync", "queued", True)
+    return jsonify({"ok": True, "queued": True})
+
+
+@app.get("/api/modqueue")
+@login_required()
+def api_modqueue():
+    return jsonify(modqueue())
+
+
+@app.get("/api/modlog")
+@login_required()
+def api_modlog():
+    return jsonify(modlog())
+
+
+@app.post("/api/moderate")
+@login_required()
+def api_moderate():
+    body = request.get_json(silent=True) or {}
+    thing_id = str(body.get("id", ""))
+    action = str(body.get("action", ""))
+    if not thing_id.startswith(("t1_", "t3_")):
+        return jsonify({"ok": False, "error": "invalid id"}), 400
+    if action not in MODERATE_ACTIONS:
+        return jsonify({"ok": False, "error": f"unknown action {action!r}"}), 400
+    return jsonify(moderate(thing_id, action, str(body.get("reason_id", "")), str(body.get("mod_note", ""))))
+
+
+@app.post("/api/useraction")
+@login_required()
+def api_useraction():
+    body = request.get_json(silent=True) or {}
+    action = str(body.get("action", ""))
+    if action not in ("ban", "unban", "mute", "unmute", "approve_user"):
+        return jsonify({"ok": False, "error": f"unknown action {action!r}"}), 400
+    res = user_action(
+        action,
+        str(body.get("username", "")),
+        reason=str(body.get("reason", "")),
+        note=str(body.get("note", "")),
+        duration=int(body.get("duration", 0) or 0),
+        message=str(body.get("message", "")),
+    )
+    return jsonify(res)
+
+
+@app.get("/api/removalreasons")
+@login_required()
+def api_removalreasons():
+    return jsonify(removal_reasons())
+
+
+@app.get("/api/flairs")
+@login_required()
+def api_flairs():
+    return jsonify(link_flairs())
+
+
+@app.post("/api/flairs")
+@login_required()
+def api_flairs_set():
+    body = request.get_json(silent=True) or {}
+    tid = str(body.get("flair_template_id", ""))
+    link = str(body.get("link", ""))
+    if not tid or not link:
+        return jsonify({"ok": False, "error": "link and flair_template_id required"}), 400
+    return jsonify(set_flair(link, tid, str(body.get("text", ""))))
+
+
+@app.post("/api/moderatorinvite")
+@login_required()
+def api_mod_invite():
+    body = request.get_json(silent=True) or {}
+    perms = body.get("permissions")
+    if perms is not None and not isinstance(perms, list):
+        return jsonify({"ok": False, "error": "permissions must be a list"}), 400
+    return jsonify(moderator_invite(str(body.get("username", "")), perms))
+
+
+@app.post("/api/moderatorremove")
+@login_required()
+def api_mod_remove():
+    body = request.get_json(silent=True) or {}
+    return jsonify(moderator_remove(str(body.get("username", ""))))
+
+
+@app.get("/api/modmail")
+@login_required()
+def api_modmail():
+    return jsonify(modmail_list())
+
+
+@app.get("/api/modmail/<cid>")
+@login_required()
+def api_modmail_thread(cid):
+    return jsonify(modmail_thread(cid))
+
+
+@app.post("/api/modmail/<cid>/reply")
+@login_required()
+def api_modmail_reply(cid):
+    body = request.get_json(silent=True) or {}
+    return jsonify(modmail_reply(cid, str(body.get("body", ""))))
+
+
+@app.get("/api/subinfo")
+@login_required()
+def api_subinfo():
+    return jsonify(sub_info())
+
+
+# --------------------------------------------------------------------------- routes: console users (admin)
+@app.get("/api/users")
+@login_required(admin=True)
+def api_users():
+    conn = db()
+    rows = conn.execute("SELECT id,username,role,active,created_at,last_login FROM users ORDER BY id").fetchall()
+    conn.close()
+    return jsonify({"ok": True, "items": [dict(r) for r in rows]})
+
+
+@app.post("/api/users")
+@login_required(admin=True)
+def api_users_add():
+    body = request.get_json(silent=True) or {}
+    username = str(body.get("username", "")).strip()
+    password = str(body.get("password", ""))
+    role = str(body.get("role", "mod"))
+    if not username or len(username) < 2 or not password or len(password) < 8:
+        return jsonify({"ok": False, "error": "username (>=2) and password (>=8) required"}), 400
+    if role not in ("admin", "mod"):
+        return jsonify({"ok": False, "error": "role must be admin or mod"}), 400
+    conn = db()
+    try:
+        conn.execute(
+            "INSERT INTO users (username,password_hash,role,active,created_at) VALUES (?,?,?,1,?)",
+            (username, generate_password_hash(password), role, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())),
+        )
+        conn.commit()
+    except sqlite3.IntegrityError:
+        return jsonify({"ok": False, "error": "username exists"}), 409
+    finally:
+        conn.close()
+    log_action("console:add_user", f"{username}:{role}", True)
+    return jsonify({"ok": True})
+
+
+@app.post("/api/users/<int:uid>/password")
+@login_required(admin=True)
+def api_users_pw(uid):
+    body = request.get_json(silent=True) or {}
+    pw = str(body.get("password", ""))
+    if len(pw) < 8:
+        return jsonify({"ok": False, "error": "password >= 8"}), 400
+    conn = db()
+    r = conn.execute("UPDATE users SET password_hash=? WHERE id=?", (generate_password_hash(pw), uid))
+    conn.commit()
+    conn.close()
+    if not r.rowcount:
+        return jsonify({"ok": False, "error": "not found"}), 404
+    log_action("console:set_password", str(uid), True)
+    return jsonify({"ok": True})
+
+
+@app.post("/api/users/<int:uid>/role")
+@login_required(admin=True)
+def api_users_role(uid):
+    body = request.get_json(silent=True) or {}
+    role = str(body.get("role", ""))
+    if role not in ("admin", "mod"):
+        return jsonify({"ok": False, "error": "role must be admin or mod"}), 400
+    if uid == g.user["id"] and role != "admin":
+        return jsonify({"ok": False, "error": "cannot demote yourself"}), 400
+    conn = db()
+    r = conn.execute("UPDATE users SET role=? WHERE id=?", (role, uid))
+    conn.commit()
+    conn.close()
+    if not r.rowcount:
+        return jsonify({"ok": False, "error": "not found"}), 404
+    log_action("console:set_role", f"{uid}:{role}", True)
+    return jsonify({"ok": True})
+
+
+@app.post("/api/users/<int:uid>/active")
+@login_required(admin=True)
+def api_users_active(uid):
+    body = request.get_json(silent=True) or {}
+    active = 1 if body.get("active") else 0
+    if uid == g.user["id"] and not active:
+        return jsonify({"ok": False, "error": "cannot disable yourself"}), 400
+    conn = db()
+    r = conn.execute("UPDATE users SET active=? WHERE id=?", (active, uid))
+    conn.commit()
+    conn.close()
+    if not r.rowcount:
+        return jsonify({"ok": False, "error": "not found"}), 404
+    log_action("console:set_active", f"{uid}:{active}", True)
+    return jsonify({"ok": True})
+
+
+@app.delete("/api/users/<int:uid>")
+@login_required(admin=True)
+def api_users_delete(uid):
+    if uid == g.user["id"]:
+        return jsonify({"ok": False, "error": "cannot delete yourself"}), 400
+    conn = db()
+    r = conn.execute("DELETE FROM users WHERE id=?", (uid,))
+    conn.commit()
+    conn.close()
+    if not r.rowcount:
+        return jsonify({"ok": False, "error": "not found"}), 404
+    log_action("console:delete_user", str(uid), True)
+    return jsonify({"ok": True})
+
+
+# --------------------------------------------------------------------------- html
+HTML = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>r/glinet mod console</title>
+<style>
+:root{color-scheme:dark}
+body{margin:0;font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#12121a;color:#e6e6ef}
+header{display:flex;align-items:baseline;gap:12px;padding:14px 20px;background:#1a1a26;border-bottom:1px solid #2b2b3d;flex-wrap:wrap}
+h1{font-size:18px;margin:0}
+#who{opacity:.65;font-size:12px;margin-left:auto}
+nav{display:flex;gap:8px;padding:12px 20px;flex-wrap:wrap}
+nav button{background:#232336;color:#dcdcf0;border:1px solid #34344c;border-radius:6px;padding:6px 12px;cursor:pointer}
+nav button.on{background:#4b3fa8;border-color:#6a5cd0}
+main{padding:0 20px 40px}
+section{display:none}section.on{display:block}
+.card{background:#1a1a26;border:1px solid #2b2b3d;border-radius:8px;padding:12px 14px;margin-bottom:10px}
+.card h3{margin:0 0 4px;font-size:14px}
+.meta{font-size:12px;opacity:.65;margin-bottom:6px}
+.body{white-space:pre-wrap;font-size:13px;margin:4px 0 8px}
+.btns{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.btns button,b.mini{border:1px solid #34344c;background:#232336;color:#e6e6ef;border-radius:5px;padding:4px 10px;cursor:pointer;font-size:12px}
+.btns button:hover{border-color:#6a5cd0}
+.btns .ok{background:#1f5c3a;border-color:#2f8a58}
+.btns .bad{background:#6b2230;border-color:#a13a4a}
+.btns .warn{background:#6b4d1f;border-color:#a1782f}
+a{color:#9b8cff}
+pre{background:#0e0e15;border:1px solid #2b2b3d;border-radius:6px;padding:10px;max-height:420px;overflow:auto;font-size:12px;white-space:pre-wrap}
+table{border-collapse:collapse;width:100%;font-size:12px}
+td,th{border-bottom:1px solid #2b2b3d;padding:5px 8px;text-align:left;vertical-align:top}
+.tag{display:inline-block;background:#2b2b3d;border-radius:4px;padding:1px 6px;margin-right:4px;font-size:11px}
+.r{background:#6b2230}
+.row{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+button.primary{background:#4b3fa8;border:none;color:#fff;border-radius:6px;padding:7px 14px;cursor:pointer}
+input,select,textarea{background:#0e0e15;color:#e6e6ef;border:1px solid #34344c;border-radius:6px;padding:6px 8px;font:inherit}
+textarea{width:100%;box-sizing:border-box;min-height:70px}
+.msg{font-size:12px;margin-top:6px;min-height:14px}
+.msg.ok{color:#7fe0a8}.msg.err{color:#ff8a9b}
+.formrow{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}
+</style></head>
+<body>
+<header><h1>r/glinet mod console</h1><span id="who">__SUB__ · signed in as <b>__USER__</b> (__ROLE__)</span>
+<form method="post" action="/logout" style="margin:0"><button class="mini" type="submit">Sign out</button></form></header>
+<nav>
+  <button data-tab="modqueue" class="on">Mod queue</button>
+  <button data-tab="modmail">Modmail</button>
+  <button data-tab="modlog">Mod log</button>
+  <button data-tab="users" id="nav-users">Users</button>
+  <button data-tab="sync">Wiki sync</button>
+  <button data-tab="sub">Subreddit</button>
+</nav>
+<main>
+<section id="tab-modqueue" class="on">
+  <div class="row"><div id="mq-status" class="meta">loading…</div><button class="primary" id="mq-reload">Reload</button></div>
+  <div id="mq"></div>
+</section>
+<section id="tab-modmail">
+  <div class="row"><div id="mm-status" class="meta">loading…</div><button class="primary" id="mm-reload">Reload</button></div>
+  <div id="mm-list"></div>
+  <div id="mm-thread"></div>
+</section>
+<section id="tab-modlog">
+  <div class="row"><div class="meta" id="ml-status">loading…</div></div>
+  <div id="ml"></div>
+</section>
+<section id="tab-users">
+  <div class="card" id="users-admin">
+    <div class="row"><div class="meta" id="us-status">loading…</div></div>
+    <div class="formrow">
+      <input id="nu-name" placeholder="username" autocomplete="off">
+      <input id="nu-pw" placeholder="password (>=8)" type="password" autocomplete="new-password">
+      <select id="nu-role"><option value="mod">mod</option><option value="admin">admin</option></select>
+      <button class="primary" id="nu-add">Add user</button>
+      <span class="msg" id="nu-msg"></span>
+    </div>
+    <div id="us-list"></div>
+    <div class="meta">Mods can use every tab except Users. The account that bootstrapped from the console secret is an admin.</div>
+  </div>
+  <div class="card" id="users-denied" style="display:none"><div class="meta">Admin only — ask an admin for an account or a role change.</div></div>
+</section>
+<section id="tab-sync">
+  <div class="card">
+    <div class="row"><div id="sync-status" class="meta">loading…</div><button class="primary" id="sync-now">Sync now</button></div>
+    <pre id="sync-log"></pre>
+  </div>
+  <div class="card"><h3>Recent actions</h3><div id="actions" class="meta">none</div></div>
+</section>
+<section id="tab-sub">
+  <div class="card"><h3>r/glinet</h3><div id="sub-info" class="meta">loading…</div></div>
+  <div class="card"><h3>Moderators</h3><div id="sub-mods" class="meta">loading…</div>
+    <div class="formrow">
+      <input id="mi-name" placeholder="username to invite">
+      <label><input type="checkbox" class="mi-perm" value="posts" checked> posts</label>
+      <label><input type="checkbox" class="mi-perm" value="mail" checked> mail</label>
+      <label><input type="checkbox" class="mi-perm" value="wiki" checked> wiki</label>
+      <label><input type="checkbox" class="mi-perm" value="flair" checked> flair</label>
+      <label><input type="checkbox" class="mi-perm" value="config"> config</label>
+      <label><input type="checkbox" class="mi-perm" value="access"> access</label>
+      <label><input type="checkbox" class="mi-perm" value="chat_config"> chat_config</label>
+      <label><input type="checkbox" class="mi-perm" value="chat_operator"> chat_operator</label>
+      <button class="primary" id="mi-send">Invite moderator</button>
+      <span class="msg" id="mi-msg"></span>
+    </div>
+    <div class="meta">Untick every permission and hit invite for full permissions (+all).</div>
+  </div>
+  <div class="card"><h3>Rules</h3><div id="sub-rules"></div></div>
+</section>
+</main>
+<script>
+const SUB="__SUB__", ROLE="__ROLE__", ADMIN="__ADMIN__"==="1";
+function el(t,c,txt){const n=document.createElement(t); if(c)n.className=c; if(txt!==undefined)n.textContent=txt; return n;}
+function ago(ts){if(!ts)return"";const s=Math.floor(Date.now()/1000-ts); if(s<60)return s+"s ago"; if(s<3600)return Math.floor(s/60)+"m ago"; if(s<86400)return Math.floor(s/3600)+"h ago"; return Math.floor(s/86400)+"d ago";}
+const tabs=["modqueue","modmail","modlog","users","sync","sub"];
+document.querySelectorAll("nav button").forEach(b=>b.onclick=()=>{
+  document.querySelectorAll("nav button").forEach(x=>x.classList.remove("on"));
+  document.querySelectorAll("main section").forEach(x=>x.classList.remove("on"));
+  b.classList.add("on"); document.getElementById("tab-"+b.dataset.tab).classList.add("on");
+  if(b.dataset.tab==="modmail") loadMM(); if(b.dataset.tab==="modlog") loadML(); if(b.dataset.tab==="users") loadUsers(); if(b.dataset.tab==="sub") loadSub();
+});
+async function api(p,o){const r=await fetch(p,Object.assign({headers:{"Content-Type":"application/json"}},o||{})); let j={}; try{j=await r.json();}catch(e){} if(r.status===401){location.href="/login";return {ok:false};} if(!r.ok) throw new Error(j.error||("HTTP "+r.status)); return j;}
+async function post(p,b){return api(p,{method:"POST",body:JSON.stringify(b||{})});}
+
+// ---- shared metadata (removal reasons / post flairs)
+let REASONS=[], FLAIRS=[];
+async function loadMeta(){
+  try{const r=await api("/api/removalreasons"); if(r.ok) REASONS=r.items||[];}catch(e){}
+  try{const f=await api("/api/flairs"); if(f.ok) FLAIRS=f.items||[];}catch(e){}
+}
+
+// ---- mod queue
+function renderMQ(d){
+  const box=document.getElementById("mq"); box.textContent="";
+  document.getElementById("mq-status").textContent=d.ok?(d.items.length+" item(s) in mod queue"):("error: "+d.error);
+  if(!d.ok)return;
+  d.items.forEach(it=>{
+    const c=el("div","card");
+    c.appendChild(el("h3","",(it.kind==="t1"?"[comment] ":"[post] ")+(it.title||"(no title)")));
+    c.appendChild(el("div","meta","u/"+it.author+" · "+ago(it.created_utc)+" · score "+it.score+(it.num_comments!=null?" · "+it.num_comments+" comments":"")+(it.locked?" · locked":"")+(it.removed_by_category?" · removed: "+it.removed_by_category:"")));
+    if(it.reports&&it.reports.length){const rep=el("div","meta"); it.reports.forEach(r=>rep.appendChild(el("span","tag r",r))); c.appendChild(rep);}
+    if(it.body) c.appendChild(el("div","body",it.body));
+    const btns=el("div","btns");
+    function mk(label,cls,fn){const b=el("button",cls,label); b.onclick=async()=>{b.disabled=true; try{await fn();}catch(e){alert(e.message);} b.disabled=false;}; return b;}
+    let reasonSel=null;
+    if(REASONS.length){
+      reasonSel=el("select"); const o0=el("option","","removal reason…"); o0.value=""; reasonSel.appendChild(o0);
+      REASONS.forEach(r=>{const o=el("option","",r.title||r.id); o.value=r.id; reasonSel.appendChild(o);});
+      btns.appendChild(reasonSel);
+    }
+    btns.appendChild(mk("Approve","ok",async()=>{const r=await post("/api/moderate",{id:it.id,action:"approve"}); if(r.ok) c.remove(); else alert(JSON.stringify(r));}));
+    btns.appendChild(mk("Remove","bad",async()=>{const body={id:it.id,action:"remove"}; if(reasonSel&&reasonSel.value) body.reason_id=reasonSel.value; const r=await post("/api/moderate",body); if(r.ok) c.remove(); else alert(JSON.stringify(r));}));
+    btns.appendChild(mk("Spam","bad",async()=>{const r=await post("/api/moderate",{id:it.id,action:"spam"}); if(r.ok) c.remove(); else alert(JSON.stringify(r));}));
+    btns.appendChild(mk(it.locked?"Unlock":"Lock","warn",async()=>{const r=await post("/api/moderate",{id:it.id,action:it.locked?"unlock":"lock"}); alert(r.ok?"done":"failed: "+JSON.stringify(r));}));
+    btns.appendChild(mk("Ignore reports","",async()=>{const r=await post("/api/moderate",{id:it.id,action:"ignore_reports"}); alert(r.ok?"done":"failed: "+JSON.stringify(r));}));
+    if(it.author&&it.author!=="[deleted]"){
+      btns.appendChild(mk("Ban author","bad",async()=>{
+        const reason=prompt("Ban reason (optional):",""); if(reason===null)return;
+        const days=prompt("Duration in days (0 = permanent):","0"); if(days===null)return;
+        const note=prompt("Mod note (optional):",""); if(note===null)return;
+        const r=await post("/api/useraction",{username:it.author,action:"ban",reason:reason,duration:parseInt(days||"0",10)||0,note:note});
+        alert(r.ok?"banned u/"+it.author:"failed: "+JSON.stringify(r));
+      }));
+    }
+    c.appendChild(btns);
+    if(it.kind==="t3"&&FLAIRS.length){
+      const frow=el("div","formrow");
+      const fsel=el("select"); const f0=el("option","","choose flair…"); f0.value=""; fsel.appendChild(f0);
+      FLAIRS.forEach(f=>{const o=el("option","",f.text||"(no text)"); o.value=f.id; fsel.appendChild(o);});
+      const fb=el("button","mini","Apply flair");
+      fb.onclick=async()=>{ if(!fsel.value)return; fb.disabled=true; try{const r=await post("/api/flairs",{link:it.id,flair_template_id:fsel.value}); alert(r.ok?"flair applied":"failed: "+JSON.stringify(r));}catch(e){alert(e.message);} fb.disabled=false; };
+      frow.appendChild(el("span","meta","Post flair:")); frow.appendChild(fsel); frow.appendChild(fb); c.appendChild(frow);
+    }
+    if(it.permalink){const a=el("a","","open on Reddit"); a.href=it.permalink; a.target="_blank"; a.rel="noopener"; const w=el("div","meta"); w.appendChild(a); c.appendChild(w);}
+    box.appendChild(c);
+  });
+}
+async function loadMQ(){document.getElementById("mq-status").textContent="loading…"; try{renderMQ(await api("/api/modqueue"));}catch(e){document.getElementById("mq-status").textContent="error: "+e.message;}}
+document.getElementById("mq-reload").onclick=loadMQ;
+
+// ---- modmail
+let mmCur=null;
+function renderMMList(d){
+  const box=document.getElementById("mm-list"); box.textContent="";
+  document.getElementById("mm-status").textContent=d.ok?(d.items.length+" conversation(s)"):("error: "+d.error);
+  if(!d.ok)return;
+  d.items.forEach(c=>{
+    const card=el("div","card");
+    const h=el("h3","",(c.subject||"(no subject)")+(c.isInternal?" [mod]" + (c.highlighted?" ★":""):""));
+    card.appendChild(h);
+    card.appendChild(el("div","meta","("+c.author+") · "+ago(c.lastUpdated)+" · "+c.numMessages+" msg"+(c.muted?" · muted":"")));
+    const b=el("button","mini","Open"); b.onclick=()=>openThread(c.id); const w=el("div","btns"); w.appendChild(b); card.appendChild(w);
+    box.appendChild(card);
+  });
+}
+async function loadMM(){try{renderMMList(await api("/api/modmail"));}catch(e){document.getElementById("mm-status").textContent="error: "+e.message;}}
+document.getElementById("mm-reload").onclick=loadMM;
+async function openThread(cid){
+  const t=document.getElementById("mm-thread"); t.textContent="loading…";
+  try{
+    const d=await api("/api/modmail/"+cid);
+    t.textContent="";
+    if(!d.ok){t.textContent="error: "+d.error;return;}
+    const card=el("div","card"); card.appendChild(el("h3","",(d.conversation&&d.conversation.subject)||cid));
+    d.messages.forEach(m=>{
+      const c=el("div","card");
+      c.appendChild(el("div","meta",(m.author||"?")+" · "+new Date((m.date||0)).toLocaleString()+(m.isInternal?" · internal":"")));
+      c.appendChild(el("div","body",m.body));
+      card.appendChild(c);
+    });
+    const ta=el("textarea"); ta.placeholder="Reply as the mod team…";
+    const btn=el("button","primary","Send reply"); const msg=el("span","msg");
+    btn.onclick=async()=>{btn.disabled=true; try{const r=await post("/api/modmail/"+cid+"/reply",{body:ta.value}); if(r.ok){msg.className="msg ok"; msg.textContent="sent"; ta.value=""; setTimeout(()=>openThread(cid),700);} else {msg.className="msg err"; msg.textContent="failed: "+JSON.stringify(r.errors||r);} }catch(e){msg.className="msg err"; msg.textContent=e.message;} btn.disabled=false;};
+    card.appendChild(ta); const row=el("div","formrow"); row.appendChild(btn); row.appendChild(msg); card.appendChild(row);
+    t.appendChild(card);
+  }catch(e){t.textContent="error: "+e.message;}
+}
+
+// ---- mod log
+function renderML(d){
+  const box=document.getElementById("ml"); box.textContent="";
+  document.getElementById("ml-status").textContent=d.ok?(d.items.length+" entries"):("error: "+d.error);
+  if(!d.ok)return;
+  const tb=el("table"); const hr=el("tr"); ["when","mod","action","target"].forEach(h=>hr.appendChild(el("th","",h))); tb.appendChild(hr);
+  d.items.forEach(it=>{const tr=el("tr");
+    tr.appendChild(el("td","",it.created_utc?ago(it.created_utc):""));
+    tr.appendChild(el("td","",it.mod||""));
+    tr.appendChild(el("td","",[it.action,it.details,it.description].filter(Boolean).join(" · ")));
+    const td=el("td"); if(it.permalink){const a=el("a","",it.title||it.target_author||"link"); a.href=it.permalink;a.target="_blank";a.rel="noopener";td.appendChild(a);} else td.textContent=it.title||it.target_author||it.body||""; tr.appendChild(td); tb.appendChild(tr);});
+  box.appendChild(tb);
+}
+async function loadML(){try{renderML(await api("/api/modlog"));}catch(e){document.getElementById("ml-status").textContent="error: "+e.message;}}
+
+// ---- users (admin)
+async function loadUsers(){
+  if(!ADMIN){document.getElementById("users-denied").style.display=""; document.getElementById("users-admin").style.display="none"; return;}
+  document.getElementById("users-denied").style.display="none";
+  try{
+    const d=await api("/api/users");
+    document.getElementById("us-status").textContent=d.items.length+" console user(s)";
+    const box=document.getElementById("us-list"); box.textContent="";
+    const tb=el("table"); const hr=el("tr"); ["user","role","active","created","last login","actions"].forEach(h=>hr.appendChild(el("th","",h))); tb.appendChild(hr);
+    d.items.forEach(u=>{
+      const tr=el("tr");
+      tr.appendChild(el("td","",u.username));
+      const roleTd=el("td"); const sel=el("select"); ["admin","mod"].forEach(r=>{const o=el("option","",r); o.value=r; if(u.role===r)o.selected=true; sel.appendChild(o);});
+      sel.onchange=async()=>{const r=await post("/api/users/"+u.id+"/role",{role:sel.value}); if(!r.ok){alert(r.error||JSON.stringify(r)); loadUsers();}};
+      roleTd.appendChild(sel); tr.appendChild(roleTd);
+      tr.appendChild(el("td","",u.active?"yes":"no"));
+      tr.appendChild(el("td","",u.created_at||""));
+      tr.appendChild(el("td","",u.last_login||"never"));
+      const act=el("td");
+      const b1=el("button","mini",u.active?"Disable":"Enable"); b1.onclick=async()=>{const r=await post("/api/users/"+u.id+"/active",{active:!u.active}); if(!r.ok)alert(r.error||JSON.stringify(r)); loadUsers();};
+      const b2=el("button","mini","Reset pw"); b2.onclick=async()=>{const pw=prompt("New password (>=8):",""); if(pw===null)return; const r=await post("/api/users/"+u.id+"/password",{password:pw}); if(!r.ok)alert(r.error||JSON.stringify(r)); else alert("password set");};
+      const b3=el("button","mini","Delete"); b3.onclick=async()=>{if(!confirm("Delete user "+u.username+"?"))return; const r=await api("/api/users/"+u.id,{method:"DELETE"}); if(!r.ok)alert(r.error||JSON.stringify(r)); loadUsers();};
+      act.appendChild(b1); act.appendChild(b2); act.appendChild(b3); tr.appendChild(act);
+      tb.appendChild(tr);
+    });
+    box.appendChild(tb);
+  }catch(e){document.getElementById("us-status").textContent="error: "+e.message;}
+}
+document.getElementById("nu-add").onclick=async()=>{
+  const msg=document.getElementById("nu-msg"); msg.className="msg"; msg.textContent="…";
+  try{const r=await post("/api/users",{username:document.getElementById("nu-name").value,password:document.getElementById("nu-pw").value,role:document.getElementById("nu-role").value});
+    if(r.ok){msg.className="msg ok"; msg.textContent="added"; document.getElementById("nu-name").value=""; document.getElementById("nu-pw").value=""; loadUsers();}
+    else {msg.className="msg err"; msg.textContent=r.error||"failed";}}catch(e){msg.className="msg err"; msg.textContent=e.message;}
+};
+
+// ---- sync
+async function loadSync(){
+  try{
+    const d=await api("/api/status");
+    let s="r/"+d.subreddit+" · "+d.repo+"@"+d.branch+" · every "+d.interval+"s"+(d.sync_running?" · SYNC RUNNING":"");
+    if(d.last_sync){s+=" · last sync "+(d.last_sync.ok?"ok":"FAILED")+" at "+d.last_sync.at; if(d.last_sync.summary)s+=" ("+JSON.stringify(d.last_sync.summary)+")"; if(d.last_sync.error)s+=" — "+d.last_sync.error;}
+    document.getElementById("sync-status").textContent=s;
+    document.getElementById("sync-log").textContent=(d.log||[]).join("\n");
+    const a=document.getElementById("actions"); a.textContent="";
+    (d.actions||[]).slice(0,40).forEach(x=>a.appendChild(el("div","meta",x.at+" ["+x.user+"] "+x.action+" "+x.detail+" → "+(x.ok?"ok":"fail"))));
+    if(!(d.actions||[]).length)a.textContent="none";
+  }catch(e){document.getElementById("sync-status").textContent="error: "+e.message;}
+}
+document.getElementById("sync-now").onclick=async()=>{await post("/api/sync",{}); setTimeout(loadSync,1500);};
+
+// ---- sub info + moderator management
+async function loadSub(){
+  try{const d=await api("/api/subinfo");
+    document.getElementById("sub-info").textContent="r/"+d.subreddit+" — "+d.title+" · "+(d.subscribers||0).toLocaleString()+" subscribers";
+    const r=document.getElementById("sub-rules"); r.textContent=""; (d.rules||[]).forEach((x,i)=>{const c=el("div","card"); c.appendChild(el("h3","","Rule "+(i+1)+": "+(x.title||""))); if(x.desc)c.appendChild(el("div","meta",x.desc)); r.appendChild(c);});
+    const md=document.getElementById("sub-mods"); md.textContent="";
+    (d.moderators||[]).forEach(n=>{
+      const row=el("div","meta"); row.appendChild(el("span","",n+" "));
+      const b=el("button","mini","Remove");
+      b.onclick=async()=>{ if(!confirm("Remove moderator u/"+n+"?"))return; const res=await post("/api/moderatorremove",{username:n}); alert(res.ok?"removed u/"+n:"failed: "+JSON.stringify(res)); loadSub(); };
+      row.appendChild(b); md.appendChild(row);
+    });
+  }catch(e){document.getElementById("sub-info").textContent="error: "+e.message;}
+}
+document.getElementById("mi-send").onclick=async()=>{
+  const perms=Array.from(document.querySelectorAll(".mi-perm:checked")).map(x=>x.value);
+  const m=document.getElementById("mi-msg"); m.className="msg"; m.textContent="…";
+  try{const r=await post("/api/moderatorinvite",{username:document.getElementById("mi-name").value, permissions: perms.length?perms:null});
+    m.className="msg "+(r.ok?"ok":"err"); m.textContent=r.ok?"invited":"failed: "+(r.error||JSON.stringify(r.errors||r));
+  }catch(e){m.className="msg err"; m.textContent=e.message;}
+};
+
+if(!ADMIN) document.getElementById("nav-users").textContent="Users (admin only)";
+loadMeta().then(()=>loadMQ()); loadSync();
+setInterval(()=>{if(document.getElementById("tab-modqueue").classList.contains("on"))loadMQ(); if(document.getElementById("tab-sync").classList.contains("on"))loadSync();},30000);
+</script></body></html>"""
+
+
+def main():
+    loop.start()
+    try:
+        from waitress import serve
+
+        serve(app, host="0.0.0.0", port=PORT, threads=8)
+    except ImportError:
+        app.run(host="0.0.0.0", port=PORT, threaded=True)
+
+
+if __name__ == "__main__":
+    main()
