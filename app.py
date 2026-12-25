@@ -236,8 +236,13 @@ def modqueue(limit: int = 50) -> dict:
     if st != 200:
         return {"ok": False, "status": st, "error": str(j)[:300]}
     items = []
+    admin_removed = 0
     for ch in j.get("data", {}).get("children", []):
         d = ch.get("data", {})
+        if "Removed by Reddit" in ((d.get("body") or "") + " " + (d.get("title") or "")):
+            # Reddit admin removals: approve/remove/spam all return HTTP 500 from Reddit; not actionable.
+            admin_removed += 1
+            continue
         reports = []
         for r in (d.get("mod_reports") or []) + (d.get("user_reports") or []):
             if isinstance(r, (list, tuple)) and r:
@@ -258,7 +263,7 @@ def modqueue(limit: int = 50) -> dict:
                 "removed_by_category": d.get("removed_by_category"),
             }
         )
-    return {"ok": True, "items": items}
+    return {"ok": True, "items": items, "admin_removed": admin_removed}
 
 
 def modlog(limit: int = 30) -> dict:
@@ -962,7 +967,7 @@ async function loadMeta(){
 // ---- mod queue
 function renderMQ(d){
   const box=document.getElementById("mq"); box.textContent="";
-  document.getElementById("mq-status").textContent=d.ok?(d.items.length+" item(s) in mod queue"):("error: "+d.error);
+  document.getElementById("mq-status").textContent=d.ok?(d.items.length+" item(s) in mod queue"+(d.admin_removed?" · "+d.admin_removed+" removed by Reddit admins (not actionable — hidden)":"")):("error: "+d.error);
   if(!d.ok)return;
   d.items.forEach(it=>{
     const c=el("div","card");
