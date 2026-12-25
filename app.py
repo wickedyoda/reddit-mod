@@ -1296,6 +1296,7 @@ HTML = r"""<!doctype html>
 <title>r/glinet mod console</title>
 <style>
 :root{color-scheme:dark}
+*,*::before,*::after{box-sizing:border-box}
 body{margin:0;font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#12121a;color:#e6e6ef}
 header{display:flex;align-items:baseline;gap:12px;padding:14px 20px;background:#1a1a26;border-bottom:1px solid #2b2b3d;flex-wrap:wrap}
 h1{font-size:18px;margin:0}
@@ -1316,7 +1317,7 @@ section{display:none}section.on{display:block}
 .btns .bad{background:#6b2230;border-color:#a13a4a}
 .btns .warn{background:#6b4d1f;border-color:#a1782f}
 a{color:#9b8cff}
-a.mini{border:1px solid #34344c;background:#232336;border-radius:5px;padding:3px 9px;font-size:12px;text-decoration:none;display:inline-block}
+a.mini{border:1px solid #34344c;background:#232336;border-radius:5px;padding:3px 9px;font-size:12px;text-decoration:none;display:inline-block;max-width:100%}
 pre{background:#0e0e15;border:1px solid #2b2b3d;border-radius:6px;padding:10px;max-height:420px;overflow:auto;font-size:12px;white-space:pre-wrap}
 table{border-collapse:collapse;width:100%;font-size:12px}
 td,th{border-bottom:1px solid #2b2b3d;padding:5px 8px;text-align:left;vertical-align:top}
@@ -1329,6 +1330,30 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
 .msg{font-size:12px;margin-top:6px;min-height:14px}
 .msg.ok{color:#7fe0a8}.msg.err{color:#ff8a9b}
 .formrow{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}
+.meta,.body,pre,td,th{overflow-wrap:anywhere;word-break:break-word}
+.row>div{min-width:0}
+@media (max-width: 760px){
+  body{font-size:14px}
+  header{padding:10px 12px;gap:8px}
+  header h1{font-size:16px}
+  #who{font-size:11px;flex-basis:100%;margin-left:0}
+  nav{padding:8px 12px;gap:6px}
+  nav button{padding:6px 10px;font-size:12px;flex:1 1 auto}
+  main{padding:0 12px 30px}
+  .card{padding:10px}
+  .row{gap:6px}
+  .formrow{gap:6px}
+  .formrow input,.formrow select,.formrow textarea{flex:1 1 100% !important;min-width:0 !important;width:100%}
+  .formrow label{flex:1 1 100%;display:flex;align-items:center;gap:6px}
+  .formrow button{flex:1 1 auto}
+  table{display:block;overflow-x:auto;-webkit-overflow-scrolling:touch}
+  #mm-body{flex-direction:column}
+  #mm-thread,#mm-list{width:100%;flex:1 1 auto}
+  #user-panel{width:100% !important;min-width:0 !important}
+  pre{font-size:11px}
+  .btns button,button.mini,a.mini{font-size:12px}
+  .btns select{max-width:100%}
+}
 </style></head>
 <body>
 <header><h1>r/glinet mod console</h1><span id="who">__SUB__ · signed in as <b>__USER__</b> (__ROLE__)</span>
@@ -1579,7 +1604,7 @@ async function openThread(cid){
       const mau=el("a","",m.author||"?"); mau.href="#"; mau.title="load u/"+m.author+" profile";
       mau.onclick=(ev)=>{ev.preventDefault(); loadUserPanel(m.author);};
       mmeta.appendChild(mau);
-      mmeta.appendChild(document.createTextNode(" · "+new Date((m.date||0)).toLocaleString()+(m.isInternal?" · internal":"")));
+      mmeta.appendChild(document.createTextNode(" · "+new Date((m.date||0)*1000).toLocaleString()+(m.isInternal?" · internal":"")));
       c.appendChild(mmeta);
       c.appendChild(el("div","body",m.body));
       card.appendChild(c);

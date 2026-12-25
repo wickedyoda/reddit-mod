@@ -121,3 +121,7 @@ Everything goes to the container log (`docker logs -f reddit-mod`):
 
 `/api/modmail/<id>/action` accepts `archive|unarchive|highlight|unhighlight|mute|unmute|read|unread`
 (`days: 3|7|28` for mute).
+
+## Mobile
+
+Responsive layout for phones (≤760 px): stacked modmail thread/list and profile panel, full-width form fields, wrapping nav/buttons, scrollable tables, and long strings (sync status, message bodies) wrap instead of overflowing.
