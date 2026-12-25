@@ -1309,8 +1309,8 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
 </section>
 <section id="tab-modmail">
   <div class="row"><div id="mm-status" class="meta">loading…</div><button class="primary" id="mm-reload">Reload</button></div>
-  <div id="mm-list"></div>
   <div id="mm-thread"></div>
+  <div id="mm-list"></div>
 </section>
 <section id="tab-modlog">
   <div class="row"><div class="meta" id="ml-status">loading…</div></div>
@@ -1490,16 +1490,20 @@ function renderMMList(d){
     box.appendChild(card);
   });
 }
-async function loadMM(){try{renderMMList(await api("/api/modmail"));}catch(e){document.getElementById("mm-status").textContent="error: "+e.message;}}
+async function loadMM(){document.getElementById("mm-list").style.display=""; document.getElementById("mm-thread").textContent=""; try{renderMMList(await api("/api/modmail"));}catch(e){document.getElementById("mm-status").textContent="error: "+e.message;}}
 document.getElementById("mm-reload").onclick=loadMM;
 async function openThread(cid){
   const t=document.getElementById("mm-thread"); t.textContent="loading…";
+  document.getElementById("mm-list").style.display="none"; window.scrollTo(0,0);
   try{
     const d=await api("/api/modmail/"+cid);
     t.textContent="";
     if(!d.ok){t.textContent="error: "+d.error;return;}
     const conv=d.conversation||{};
-    const card=el("div","card"); card.appendChild(el("h3","",conv.subject||cid));
+    const card=el("div","card");
+    const backB=el("button","mini","← Back to conversations"); backB.onclick=()=>{document.getElementById("mm-thread").textContent=""; loadMM();};
+    const backRow=el("div","formrow"); backRow.appendChild(backB); card.appendChild(backRow);
+    card.appendChild(el("h3","",conv.subject||cid));
     card.appendChild(el("div","meta","state: "+(conv.state||"new")+(conv.isHighlighted?" · highlighted":"")));
     const bar=el("div","btns");
     function act(action,label,cls,extra){const b=el("button","mini "+(cls||""),label); b.onclick=async()=>{b.disabled=true; try{const r=await post("/api/modmail/"+cid+"/action",Object.assign({action:action},extra||{})); if(!r.ok)alert("failed: "+JSON.stringify(r.errors||r)); else openThread(cid);}catch(e){alert(e.message);} b.disabled=false;}; return b;}
