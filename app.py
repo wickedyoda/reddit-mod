@@ -1056,6 +1056,7 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
 </style></head>
 <body>
 <header><h1>r/glinet mod console</h1><span id="who">__SUB__ · signed in as <b>__USER__</b> (__ROLE__)</span>
+<a class="mini" id="admin-options" href="/users" style="display:none">Admin options</a>
 <form method="post" action="/logout" style="margin:0"><button class="mini" type="submit">Sign out</button></form></header>
 <nav>
   <button data-tab="modqueue" class="on">Mod queue</button>
@@ -1145,6 +1146,7 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
 </main>
 <script>
 const SUB="__SUB__", ROLE="__ROLE__", ADMIN="__ADMIN__"==="1", INITIAL_TAB="__TAB__";
+if(ADMIN){const ao=document.getElementById("admin-options"); if(ao) ao.style.display="inline-block";}
 function el(t,c,txt){const n=document.createElement(t); if(c)n.className=c; if(txt!==undefined)n.textContent=txt; return n;}
 function ago(ts){if(!ts)return"";const s=Math.floor(Date.now()/1000-ts); if(s<60)return s+"s ago"; if(s<3600)return Math.floor(s/60)+"m ago"; if(s<86400)return Math.floor(s/3600)+"h ago"; return Math.floor(s/86400)+"d ago";}
 const tabs=["modqueue","modmail","modlog","users","sync","sub"];
