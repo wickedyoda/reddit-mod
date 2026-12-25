@@ -1056,6 +1056,7 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
 </style></head>
 <body>
 <header><h1>r/glinet mod console</h1><span id="who">__SUB__ · signed in as <b>__USER__</b> (__ROLE__)</span>
+<a class="mini" href="/">Home</a>
 <a class="mini" id="admin-options" href="/users" style="display:none">Admin options</a>
 <form method="post" action="/logout" style="margin:0"><button class="mini" type="submit">Sign out</button></form></header>
 <nav>
