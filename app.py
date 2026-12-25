@@ -315,6 +315,17 @@ def moderate(thing_id: str, action: str, reason_id: str = "", mod_note: str = ""
     out = {"ok": ok, "status": st, "errors": errors}
     if reason_ok is not None:
         out["reason_ok"] = reason_ok
+    if not ok:
+        msg = ""
+        if isinstance(res, dict):
+            m = res.get("message") or res.get("reason")
+            if isinstance(m, str) and m:
+                msg = m
+            elif isinstance(res.get("error"), str):
+                msg = res.get("error")
+        if not msg and errors:
+            msg = json.dumps(errors)[:300]
+        out["error"] = msg or f"Reddit returned HTTP {st}"
     return out
 
 
@@ -957,6 +968,8 @@ function renderMQ(d){
     const c=el("div","card");
     c.appendChild(el("h3","",(it.kind==="t1"?"[comment] ":"[post] ")+(it.title||"(no title)")));
     c.appendChild(el("div","meta","u/"+it.author+" · "+ago(it.created_utc)+" · score "+it.score+(it.num_comments!=null?" · "+it.num_comments+" comments":"")+(it.locked?" · locked":"")+(it.removed_by_category?" · removed: "+it.removed_by_category:"")));
+    const adminRemoved = it.removed_by_category==="reddit" || /Removed by Reddit/.test(it.title||"") || /Removed by Reddit/.test(it.body||"");
+    if(adminRemoved) c.appendChild(el("div","meta","⚠ removed by Reddit admins — Approve/Spam return HTTP 500 from Reddit; use Remove or leave it in the queue"));
     if(it.reports&&it.reports.length){const rep=el("div","meta"); it.reports.forEach(r=>rep.appendChild(el("span","tag r",r))); c.appendChild(rep);}
     if(it.body) c.appendChild(el("div","body",it.body));
     const btns=el("div","btns");
@@ -967,9 +980,9 @@ function renderMQ(d){
       REASONS.forEach(r=>{const o=el("option","",r.title||r.id); o.value=r.id; reasonSel.appendChild(o);});
       btns.appendChild(reasonSel);
     }
-    btns.appendChild(mk("Approve","ok",async()=>{const r=await post("/api/moderate",{id:it.id,action:"approve"}); if(r.ok) c.remove(); else alert(JSON.stringify(r));}));
-    btns.appendChild(mk("Remove","bad",async()=>{const body={id:it.id,action:"remove"}; if(reasonSel&&reasonSel.value) body.reason_id=reasonSel.value; const r=await post("/api/moderate",body); if(r.ok) c.remove(); else alert(JSON.stringify(r));}));
-    btns.appendChild(mk("Spam","bad",async()=>{const r=await post("/api/moderate",{id:it.id,action:"spam"}); if(r.ok) c.remove(); else alert(JSON.stringify(r));}));
+    btns.appendChild(mk("Approve","ok",async()=>{const r=await post("/api/moderate",{id:it.id,action:"approve"}); if(r.ok) c.remove(); else alert("Approve failed: "+(r.error||JSON.stringify(r)));}));
+    btns.appendChild(mk("Remove","bad",async()=>{const body={id:it.id,action:"remove"}; if(reasonSel&&reasonSel.value) body.reason_id=reasonSel.value; const r=await post("/api/moderate",body); if(r.ok) c.remove(); else alert("Remove failed: "+(r.error||JSON.stringify(r)));}));
+    btns.appendChild(mk("Spam","bad",async()=>{const r=await post("/api/moderate",{id:it.id,action:"spam"}); if(r.ok) c.remove(); else alert("Spam failed: "+(r.error||JSON.stringify(r)));}));
     btns.appendChild(mk(it.locked?"Unlock":"Lock","warn",async()=>{const r=await post("/api/moderate",{id:it.id,action:it.locked?"unlock":"lock"}); alert(r.ok?"done":"failed: "+JSON.stringify(r));}));
     btns.appendChild(mk("Ignore reports","",async()=>{const r=await post("/api/moderate",{id:it.id,action:"ignore_reports"}); alert(r.ok?"done":"failed: "+JSON.stringify(r));}));
     if(it.author&&it.author!=="[deleted]"){
