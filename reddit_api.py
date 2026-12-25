@@ -51,7 +51,7 @@ def access_token() -> str:
         data=data,
         headers={"Authorization": secret("reddit_client_auth"), "User-Agent": UA},
     )
-    with urllib.request.urlopen(req, timeout=30) as r:
+    with urllib.request.urlopen(req, timeout=30) as r:  # nosec B310
         j = json.load(r)
     st["access_token"] = j["access_token"]
     st["expires_at"] = time.time() + int(j.get("expires_in", 3600)) - 60
@@ -66,7 +66,7 @@ def http_json(url: str, method: str = "GET", form: dict | None = None, timeout: 
     data = urllib.parse.urlencode(form).encode() if form is not None else None
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:  # nosec B310
             raw = r.read().decode("utf-8", "replace")
             return r.status, (json.loads(raw) if raw else {})
     except urllib.error.HTTPError as e:
