@@ -31,6 +31,7 @@ PROXY_HOPS = max(1, int(os.environ.get("PROXY_HOPS", "1") or 1))
 COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "0").lower() in _TRUTHY
 COOKIE_SAMESITE = os.environ.get("COOKIE_SAMESITE", "Lax") or "Lax"
 SESSION_HOURS = max(1, int(os.environ.get("SESSION_HOURS", "12") or 12))
+IDLE_TIMEOUT = max(60, int(os.environ.get("IDLE_TIMEOUT", "3600") or 3600))
 DB_PATH = os.environ.get("CONSOLE_DB", "/data/console.db")
 SECRET_FILE = Path(os.environ.get("SESSION_SECRET_FILE", "/data/session_secret"))
 BOOT_AUTH_FILE = Path(os.environ.get("WEBGUI_AUTH_FILE", "/run/secrets/webgui_auth"))
@@ -124,8 +125,14 @@ def user_row(username: str | None = None, uid: int | None = None):
 
 def current_user():
     if "uid" in session:
+        last = int(session.get("last_seen") or 0)
+        if last and (time.time() - last) > IDLE_TIMEOUT:
+            session.clear()
+            g.session_timed_out = True
+            return None
         u = user_row(uid=session["uid"])
         if u and u["active"]:
+            session["last_seen"] = int(time.time())
             return u
         session.pop("uid", None)
     auth = request.authorization
@@ -144,7 +151,7 @@ def login_required(admin: bool = False):
             if not u:
                 if request.path.startswith("/api/"):
                     return jsonify({"ok": False, "error": "auth required"}), 401
-                return redirect("/login")
+                return redirect("/login?timeout=1" if getattr(g, "session_timed_out", False) else "/login")
             if admin and u["role"] != "admin":
                 return jsonify({"ok": False, "error": "admin only"}), 403
             g.user = u
@@ -592,23 +599,56 @@ def sub_info() -> dict:
 
 
 # --------------------------------------------------------------------------- routes: auth
-LOGIN_HTML = """<!doctype html><html><head><meta charset="utf-8"><title>Sign in — r/glinet mod console</title>
-<style>body{margin:0;font:14px system-ui,sans-serif;background:#12121a;color:#e6e6ef;display:flex;justify-content:center;align-items:center;height:100vh}
-.card{background:#1a1a26;border:1px solid #2b2b3d;border-radius:10px;padding:24px;width:300px}
-h1{font-size:16px;margin:0 0 14px}input{width:100%;box-sizing:border-box;margin:6px 0;padding:8px;border-radius:6px;border:1px solid #34344c;background:#0e0e15;color:#e6e6ef}
-button{width:100%;margin-top:10px;padding:9px;border:none;border-radius:6px;background:#4b3fa8;color:#fff;cursor:pointer}
-.err{color:#ff8a9b;font-size:12px;margin-top:8px}</style></head>
-<body><form class="card" method="post"><h1>r/glinet mod console</h1>
-<input name="username" placeholder="username" autocomplete="username" autofocus>
-<input name="password" type="password" placeholder="password" autocomplete="current-password">
+LOGIN_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sign in — r/glinet mod console</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#12121a;color:#e6e6ef;min-height:100vh;display:flex;flex-direction:column}
+header{display:flex;align-items:baseline;gap:12px;padding:14px 20px;background:#1a1a26;border-bottom:1px solid #2b2b3d}
+header h1{font-size:18px;margin:0}
+header .sub{font-size:12px;opacity:.6}
+.wrap{flex:1;display:flex;justify-content:center;align-items:center;padding:24px}
+.card{background:#1a1a26;border:1px solid #2b2b3d;border-radius:10px;padding:22px 24px;width:340px;max-width:100%}
+.card h2{font-size:15px;margin:0 0 4px}
+.sub{font-size:12px;opacity:.65;margin-bottom:6px}
+label{display:block;font-size:12px;opacity:.7;margin:12px 0 4px}
+input{width:100%;background:#0e0e15;color:#e6e6ef;border:1px solid #34344c;border-radius:6px;padding:8px 10px;font:inherit}
+input:focus{outline:none;border-color:#6a5cd0}
+button{width:100%;margin-top:16px;padding:9px;border:none;border-radius:6px;background:#4b3fa8;color:#fff;cursor:pointer;font:inherit}
+button:hover{background:#5a4bc4}
+.msg{font-size:12px;margin-top:10px;min-height:16px}
+.msg.err{color:#ff8a9b}.msg.ok{color:#7fe0a8}
+.foot{font-size:11px;opacity:.5;margin-top:14px}
+</style></head>
+<body>
+<header><h1>r/glinet mod console</h1><span class="sub">moderation &amp; wiki sync</span></header>
+<div class="wrap"><form class="card" method="post" action="/login">
+<h2>Sign in</h2><div class="sub">Use your console account (ask an admin if you don't have one).</div>
+<label for="u">Username</label><input id="u" name="username" autocomplete="username" autofocus>
+<label for="p">Password</label><input id="p" name="password" type="password" autocomplete="current-password">
 <button type="submit">Sign in</button>
-{{ msg }}</form></body></html>"""
+{{ msg }}
+<div class="foot">Sessions end after {{ idle }} of no activity.</div>
+</form></div></body></html>"""
+
+
+def _idle_label() -> str:
+    secs = IDLE_TIMEOUT
+    if secs % 3600 == 0:
+        h = secs // 3600
+        return f"{h} hour" + ("" if h == 1 else "s")
+    return f"{max(1, secs // 60)} minutes"
 
 
 @app.get("/login")
 def login_page():
-    msg = '<div class="err">Wrong username or password.</div>' if request.args.get("err") else ""
-    return render_template_string(LOGIN_HTML, msg=msg)
+    msg = ""
+    if request.args.get("err"):
+        msg = '<div class="msg err">Wrong username or password.</div>'
+    elif request.args.get("timeout"):
+        msg = '<div class="msg err">Session timed out after inactivity — please sign in again.</div>'
+    return render_template_string(LOGIN_HTML, msg=msg, idle=_idle_label())
 
 
 @app.post("/login")
@@ -622,6 +662,7 @@ def login_post():
         return redirect("/login?err=1")
     session.clear()
     session["uid"] = u["id"]
+    session["last_seen"] = int(time.time())
     session.permanent = True
     conn = db()
     conn.execute("UPDATE users SET last_login=? WHERE id=?", (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), u["id"]))
