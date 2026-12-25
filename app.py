@@ -328,6 +328,11 @@ def modqueue(limit: int = 50) -> dict:
     return {"ok": True, "items": items, "admin_removed": admin_removed}
 
 
+def _ml_clean(v) -> str:
+    s = "" if v is None else str(v)
+    return "" if s in ("None", "null", "undefined") else s
+
+
 def modlog(limit: int = 30) -> dict:
     st, j = rget(f"/r/{SUBREDDIT}/about/log?limit={limit}&raw_json=1")
     if st != 200:
@@ -335,17 +340,25 @@ def modlog(limit: int = 30) -> dict:
     out = []
     for ch in j.get("data", {}).get("children", []):
         d = ch.get("data", {})
+        author = _ml_clean(d.get("target_author"))
+        action = _ml_clean(d.get("action")) or ""
+        fullname = _ml_clean(d.get("target_fullname"))
+        permalink = _ml_clean(d.get("target_permalink"))
         out.append(
             {
                 "mod": d.get("mod"),
-                "target_author": d.get("target_author") or "",
-                "action": d.get("action"),
+                "target_author": author,
+                "user_url": (f"https://www.reddit.com/user/{author}") if author else "",
+                "action": action,
                 "created_utc": d.get("created_utc"),
-                "title": d.get("target_title") or "",
-                "body": (d.get("target_body") or "")[:160],
-                "description": d.get("description") or "",
-                "details": d.get("details") or "",
-                "permalink": ("https://www.reddit.com" + d.get("target_permalink")) if d.get("target_permalink") else "",
+                "title": _ml_clean(d.get("target_title")),
+                "body": _ml_clean(d.get("target_body"))[:160],
+                "description": _ml_clean(d.get("description")),
+                "details": _ml_clean(d.get("details")),
+                "target_fullname": fullname,
+                "content_kind": "comment" if fullname.startswith("t1_") else ("post" if fullname.startswith("t3_") else ""),
+                "permalink": ("https://www.reddit.com" + permalink) if permalink else "",
+                "modlog_url": f"https://old.reddit.com/r/{SUBREDDIT}/about/log/?type={action}" if action else f"https://old.reddit.com/r/{SUBREDDIT}/about/log/",
             }
         )
     return {"ok": True, "items": out}
@@ -1433,12 +1446,17 @@ function renderML(d){
   const box=document.getElementById("ml"); box.textContent="";
   document.getElementById("ml-status").textContent=d.ok?(d.items.length+" entries"):("error: "+d.error);
   if(!d.ok)return;
-  const tb=el("table"); const hr=el("tr"); ["when","mod","action","target"].forEach(h=>hr.appendChild(el("th","",h))); tb.appendChild(hr);
+  const tb=el("table"); const hr=el("tr"); ["when","mod","action","target","links"].forEach(h=>hr.appendChild(el("th","",h))); tb.appendChild(hr);
   d.items.forEach(it=>{const tr=el("tr");
     tr.appendChild(el("td","",it.created_utc?ago(it.created_utc):""));
     tr.appendChild(el("td","",it.mod||""));
     tr.appendChild(el("td","",[it.action,it.details,it.description].filter(Boolean).join(" · ")));
-    const td=el("td"); if(it.permalink){const a=el("a","",it.title||it.target_author||"link"); a.href=it.permalink;a.target="_blank";a.rel="noopener";td.appendChild(a);} else td.textContent=it.title||it.target_author||it.body||""; tr.appendChild(td); tb.appendChild(tr);});
+    const td=el("td"); td.textContent=it.title||it.body||""; tr.appendChild(td);
+    const ld=el("td"); const lw=el("div","btns");
+    if(it.target_author&&it.user_url){const a=el("a","mini","u/"+it.target_author); a.href=it.user_url; a.target="_blank"; a.rel="noopener"; lw.appendChild(a);}
+    if(it.permalink){const a=el("a","mini",it.content_kind||"content"); a.href=it.permalink; a.target="_blank"; a.rel="noopener"; lw.appendChild(a);}
+    if(it.modlog_url){const a=el("a","mini","modlog"); a.href=it.modlog_url; a.target="_blank"; a.rel="noopener"; lw.appendChild(a);}
+    ld.appendChild(lw); tr.appendChild(ld); tb.appendChild(tr);});
   box.appendChild(tb);
 }
 async function loadML(){try{renderML(await api("/api/modlog"));}catch(e){document.getElementById("ml-status").textContent="error: "+e.message;}}
