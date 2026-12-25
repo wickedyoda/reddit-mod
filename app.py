@@ -844,6 +844,94 @@ def api_useraction():
     return jsonify(res)
 
 
+def rules_raw() -> list:
+    st, rules = rget(f"/r/{SUBREDDIT}/about/rules?raw_json=1")
+    if st != 200 or not isinstance(rules, dict):
+        return []
+    out = []
+    for r in rules.get("rules") or []:
+        if not isinstance(r, dict):
+            continue
+        out.append(
+            {
+                "short_name": r.get("short_name") or "",
+                "description": r.get("description") or "",
+                "kind": r.get("kind") or "all",
+                "violation_reason": r.get("violation_reason") or "",
+                "priority": r.get("priority"),
+            }
+        )
+    out.sort(key=lambda x: x.get("priority") if x.get("priority") is not None else 999)
+    return out
+
+
+@app.get("/api/rules")
+@login_required()
+def api_rules():
+    return jsonify({"ok": True, "items": rules_raw()})
+
+
+@app.post("/api/rules/add")
+@login_required()
+def api_rules_add():
+    body = request.get_json(silent=True) or {}
+    short = str(body.get("short_name", "")).strip()
+    desc = str(body.get("description", ""))
+    kind = str(body.get("kind", "all") or "all")
+    viol = str(body.get("violation_reason", "")).strip() or short
+    if not short:
+        return jsonify({"ok": False, "error": "short_name required"}), 400
+    if kind not in ("link", "comment", "all"):
+        return jsonify({"ok": False, "error": "kind must be link, comment or all"}), 400
+    st, res = rpost(
+        "/api/add_subreddit_rule",
+        {"r": SUBREDDIT, "short_name": short, "description": desc, "kind": kind, "violation_reason": viol, "api_type": "json"},
+    )
+    errors = post_errors(res)
+    ok = st == 200 and not errors
+    log_action("rules:add", f"{short} [{kind}]", ok)
+    return jsonify({"ok": ok, "status": st, "errors": errors, "error": None if ok else (str(res)[:200])})
+
+
+@app.post("/api/rules/update")
+@login_required()
+def api_rules_update():
+    body = request.get_json(silent=True) or {}
+    old = str(body.get("old_short_name", "")).strip()
+    if not old:
+        return jsonify({"ok": False, "error": "old_short_name required"}), 400
+    cur = next((r for r in rules_raw() if r["short_name"] == old), {})
+    short = str(body.get("short_name", cur.get("short_name") or old)).strip() or old
+    desc = str(body.get("description", cur.get("description") or ""))
+    kind = str(body.get("kind", cur.get("kind") or "all") or "all")
+    viol = str(body.get("violation_reason", cur.get("violation_reason") or short))
+    if kind not in ("link", "comment", "all"):
+        return jsonify({"ok": False, "error": "kind must be link, comment or all"}), 400
+    st, res = rpost(
+        "/api/update_subreddit_rule",
+        {"r": SUBREDDIT, "old_short_name": old, "short_name": short, "description": desc, "kind": kind,
+         "violation_reason": viol, "api_type": "json"},
+    )
+    errors = post_errors(res)
+    ok = st == 200 and not errors
+    log_action("rules:update", f"{old} -> {short}", ok)
+    return jsonify({"ok": ok, "status": st, "errors": errors, "error": None if ok else (str(res)[:200])})
+
+
+@app.post("/api/rules/remove")
+@login_required()
+def api_rules_remove():
+    body = request.get_json(silent=True) or {}
+    short = str(body.get("short_name", "")).strip()
+    if not short:
+        return jsonify({"ok": False, "error": "short_name required"}), 400
+    st, res = rpost("/api/remove_subreddit_rule", {"r": SUBREDDIT, "short_name": short, "api_type": "json"})
+    errors = post_errors(res)
+    ok = st == 200 and not errors
+    log_action("rules:remove", short, ok)
+    return jsonify({"ok": ok, "status": st, "errors": errors, "error": None if ok else (str(res)[:200])})
+
+
 @app.get("/api/removalreasons")
 @login_required()
 def api_removalreasons():
@@ -1198,7 +1286,17 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
     </div>
     <div class="meta">Untick every permission and hit invite for full permissions (+all).</div>
   </div>
-  <div class="card"><h3>Rules</h3><div id="sub-rules"></div></div>
+  <div class="card"><h3>Rules</h3>
+    <div class="formrow">
+      <input id="rule-short" placeholder="short name (rule title)">
+      <select id="rule-kind"><option value="all">all</option><option value="link">link</option><option value="comment">comment</option></select>
+      <input id="rule-viol" placeholder="violation reason (report menu)">
+      <input id="rule-desc" placeholder="description" style="flex:1;min-width:220px">
+      <button class="primary" id="rule-add">Add rule</button>
+      <span class="msg" id="rule-msg"></span>
+    </div>
+    <div id="sub-rules"></div>
+  </div>
 </section>
 </main>
 <script>
@@ -1211,7 +1309,7 @@ document.querySelectorAll("nav button").forEach(b=>b.onclick=()=>{
   document.querySelectorAll("nav button").forEach(x=>x.classList.remove("on"));
   document.querySelectorAll("main section").forEach(x=>x.classList.remove("on"));
   b.classList.add("on"); document.getElementById("tab-"+b.dataset.tab).classList.add("on");
-  if(b.dataset.tab==="modmail") loadMM(); if(b.dataset.tab==="modlog") loadML(); if(b.dataset.tab==="users") loadUsers(); if(b.dataset.tab==="sub") loadSub();
+  if(b.dataset.tab==="modmail") loadMM(); if(b.dataset.tab==="modlog") loadML(); if(b.dataset.tab==="users") loadUsers(); if(b.dataset.tab==="sub"){loadSub(); loadRules();}
 });
 async function api(p,o){const r=await fetch(p,Object.assign({headers:{"Content-Type":"application/json"}},o||{})); let j={}; try{j=await r.json();}catch(e){} if(r.status===401){location.href="/login";return {ok:false};} if(!r.ok) throw new Error(j.error||("HTTP "+r.status)); return j;}
 async function post(p,b){return api(p,{method:"POST",body:JSON.stringify(b||{})});}
@@ -1387,6 +1485,37 @@ document.getElementById("us-sync").onclick=async()=>{
   }catch(e){alert(e.message);}
 };
 
+// ---- rules (edit / add / delete)
+async function loadRules(){
+  const box=document.getElementById("sub-rules"); box.textContent="";
+  try{
+    const d=await api("/api/rules");
+    if(!d.ok){box.textContent="error loading rules"; return;}
+    if(!(d.items||[]).length){box.appendChild(el("div","meta","no rules")); return;}
+    d.items.forEach((r,i)=>{
+      const c=el("div","card");
+      c.appendChild(el("h3","","Rule "+(i+1)));
+      const row=el("div","formrow");
+      const nameI=el("input"); nameI.value=r.short_name||""; nameI.placeholder="short name"; nameI.style.minWidth="180px";
+      const kindS=el("select"); ["all","link","comment"].forEach(k=>{const o=el("option","",k); o.value=k; if((r.kind||"all")===k)o.selected=true; kindS.appendChild(o);});
+      const violI=el("input"); violI.value=r.violation_reason||""; violI.placeholder="violation reason"; violI.style.minWidth="180px";
+      const descI=el("input"); descI.value=r.description||""; descI.placeholder="description"; descI.style.flex="1"; descI.style.minWidth="220px";
+      const saveB=el("button","mini ok","Save");
+      saveB.onclick=async()=>{saveB.disabled=true; try{const res=await post("/api/rules/update",{old_short_name:r.short_name,short_name:nameI.value,kind:kindS.value,violation_reason:violI.value,description:descI.value}); if(!res.ok)alert("failed: "+(res.error||JSON.stringify(res.errors||res))); else loadRules();}catch(e){alert(e.message);} saveB.disabled=false;};
+      const delB=el("button","mini bad","Delete");
+      delB.onclick=async()=>{if(!confirm('Delete rule "'+r.short_name+'"?'))return; try{const res=await post("/api/rules/remove",{short_name:r.short_name}); if(!res.ok)alert("failed: "+(res.error||JSON.stringify(res.errors||res))); else loadRules();}catch(e){alert(e.message);}};
+      row.appendChild(nameI); row.appendChild(kindS); row.appendChild(violI); row.appendChild(descI); row.appendChild(saveB); row.appendChild(delB);
+      c.appendChild(row); box.appendChild(c);
+    });
+  }catch(e){box.textContent="error: "+e.message;}
+}
+document.getElementById("rule-add").onclick=async()=>{
+  const m=document.getElementById("rule-msg"); m.className="msg"; m.textContent="…";
+  try{const r=await post("/api/rules/add",{short_name:document.getElementById("rule-short").value,violation_reason:document.getElementById("rule-viol").value,kind:document.getElementById("rule-kind").value,description:document.getElementById("rule-desc").value});
+    if(r.ok){m.className="msg ok"; m.textContent="added"; document.getElementById("rule-short").value=""; document.getElementById("rule-viol").value=""; document.getElementById("rule-desc").value=""; loadRules();}
+    else {m.className="msg err"; m.textContent=r.error||"failed";}}catch(e){m.className="msg err"; m.textContent=e.message;}
+};
+
 // ---- sync
 async function loadSync(){
   try{
@@ -1406,8 +1535,17 @@ document.getElementById("sync-now").onclick=async()=>{await post("/api/sync",{})
 async function loadSub(){
   try{const d=await api("/api/subinfo");
     document.getElementById("sub-info").textContent="r/"+d.subreddit+" — "+d.title+" · "+(d.subscribers||0).toLocaleString()+" subscribers";
-    const r=document.getElementById("sub-rules"); r.textContent=""; (d.rules||[]).forEach((x,i)=>{const c=el("div","card"); c.appendChild(el("h3","","Rule "+(i+1)+": "+(x.title||""))); if(x.desc)c.appendChild(el("div","meta",x.desc)); r.appendChild(c);});
-    const md=document.getElementById("sub-mods"); md.textContent="";
+  <div class="card"><h3>Rules</h3>
+    <div class="formrow">
+      <input id="rule-short" placeholder="short name (rule title)">
+      <select id="rule-kind"><option value="all">all</option><option value="link">link</option><option value="comment">comment</option></select>
+      <input id="rule-viol" placeholder="violation reason (report menu)">
+      <input id="rule-desc" placeholder="description" style="flex:1;min-width:220px">
+      <button class="primary" id="rule-add">Add rule</button>
+      <span class="msg" id="rule-msg"></span>
+    </div>
+    <div id="sub-rules"></div>
+  </div>    const md=document.getElementById("sub-mods"); md.textContent="";
     (d.moderators||[]).forEach(n=>{
       const row=el("div","meta"); row.appendChild(el("span","",n+" "));
       const b=el("button","mini","Remove");
@@ -1426,7 +1564,7 @@ document.getElementById("mi-send").onclick=async()=>{
 
 if(!ADMIN) document.getElementById("nav-users").textContent="Users (admin only)";
 if(INITIAL_TAB && INITIAL_TAB!=="modqueue"){const tb=document.querySelector('nav button[data-tab="'+INITIAL_TAB+'"]'); if(tb) tb.click();}
-loadMeta().then(()=>loadMQ()); loadSync();
+loadMeta().then(()=>loadMQ()); loadSync(); loadRules();
 setInterval(()=>{if(document.getElementById("tab-modqueue").classList.contains("on"))loadMQ(); if(document.getElementById("tab-sync").classList.contains("on"))loadSync();},30000);
 </script></body></html>"""
 
