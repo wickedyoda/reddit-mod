@@ -1363,9 +1363,11 @@ function renderMQ(d){
       REASONS.forEach(r=>{const o=el("option","",r.title||r.id); o.value=r.id; reasonSel.appendChild(o);});
       btns.appendChild(reasonSel);
     }
-    btns.appendChild(mk("Approve","ok",async()=>{const r=await post("/api/moderate",{id:it.id,action:"approve"}); if(r.ok) c.remove(); else alert("Approve failed: "+(r.error||JSON.stringify(r)));}));
-    btns.appendChild(mk("Remove","bad",async()=>{const body={id:it.id,action:"remove"}; if(reasonSel&&reasonSel.value) body.reason_id=reasonSel.value; const r=await post("/api/moderate",body); if(r.ok) c.remove(); else alert("Remove failed: "+(r.error||JSON.stringify(r)));}));
-    btns.appendChild(mk("Spam","bad",async()=>{const r=await post("/api/moderate",{id:it.id,action:"spam"}); if(r.ok) c.remove(); else alert("Spam failed: "+(r.error||JSON.stringify(r)));}));
+    const appB=mk("Approve","ok",async()=>{const r=await post("/api/moderate",{id:it.id,action:"approve"}); if(r.ok) c.remove(); else alert("Approve failed: "+(r.error||JSON.stringify(r)));});
+    const remB=mk("Remove","bad",async()=>{const body={id:it.id,action:"remove"}; if(reasonSel&&reasonSel.value) body.reason_id=reasonSel.value; const r=await post("/api/moderate",body); if(r.ok) c.remove(); else alert("Remove failed: "+(r.error||JSON.stringify(r)));});
+    const spamB=mk("Spam","bad",async()=>{const r=await post("/api/moderate",{id:it.id,action:"spam"}); if(r.ok) c.remove(); else alert("Spam failed: "+(r.error||JSON.stringify(r)));});
+    if(adminRemoved){[appB,remB,spamB].forEach(b=>{b.disabled=true; b.title="Reddit admin-removed — the Reddit API answers HTTP 500 for approve/remove/spam"; b.style.opacity=".4"; b.style.cursor="not-allowed";});}
+    btns.appendChild(appB); btns.appendChild(remB); btns.appendChild(spamB);
     btns.appendChild(mk(it.locked?"Unlock":"Lock","warn",async()=>{const r=await post("/api/moderate",{id:it.id,action:it.locked?"unlock":"lock"}); alert(r.ok?"done":"failed: "+JSON.stringify(r));}));
     btns.appendChild(mk("Ignore reports","",async()=>{const r=await post("/api/moderate",{id:it.id,action:"ignore_reports"}); alert(r.ok?"done":"failed: "+JSON.stringify(r));}));
     if(it.author&&it.author!=="[deleted]"){
