@@ -16,6 +16,7 @@ from functools import wraps
 from pathlib import Path
 
 from flask import Flask, Response, g, jsonify, redirect, render_template_string, request, session
+from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
 import reddit_api
@@ -24,6 +25,12 @@ import wiki_sync
 SUBREDDIT = reddit_api.SUBREDDIT
 INTERVAL = int(os.environ.get("SYNC_INTERVAL", "900"))
 PORT = int(os.environ.get("PORT", "8080"))
+_TRUTHY = ("1", "true", "yes", "on")
+TRUST_PROXY = os.environ.get("TRUST_PROXY", "0").lower() in _TRUTHY
+PROXY_HOPS = max(1, int(os.environ.get("PROXY_HOPS", "1") or 1))
+COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "0").lower() in _TRUTHY
+COOKIE_SAMESITE = os.environ.get("COOKIE_SAMESITE", "Lax") or "Lax"
+SESSION_HOURS = max(1, int(os.environ.get("SESSION_HOURS", "12") or 12))
 DB_PATH = os.environ.get("CONSOLE_DB", "/data/console.db")
 SECRET_FILE = Path(os.environ.get("SESSION_SECRET_FILE", "/data/session_secret"))
 BOOT_AUTH_FILE = Path(os.environ.get("WEBGUI_AUTH_FILE", "/run/secrets/webgui_auth"))
@@ -36,7 +43,15 @@ ACTION_LOG: deque = deque(maxlen=200)
 STARTED = time.time()
 
 app = Flask(__name__)
-app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax", PERMANENT_SESSION_LIFETIME=60 * 60 * 12)
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SECURE=COOKIE_SECURE,
+    SESSION_COOKIE_SAMESITE=COOKIE_SAMESITE,
+    PERMANENT_SESSION_LIFETIME=SESSION_HOURS * 3600,
+)
+if TRUST_PROXY:
+    # Behind nginx: honour X-Forwarded-For/Proto/Host/Port/Prefix from the proxy.
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=PROXY_HOPS, x_proto=PROXY_HOPS, x_host=PROXY_HOPS, x_port=PROXY_HOPS, x_prefix=PROXY_HOPS)
 
 
 # --------------------------------------------------------------------------- db / users
