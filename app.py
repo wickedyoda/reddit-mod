@@ -57,9 +57,13 @@ def init_db() -> None:
             role TEXT NOT NULL DEFAULT 'mod',
             active INTEGER NOT NULL DEFAULT 1,
             created_at TEXT NOT NULL,
-            last_login TEXT
+            last_login TEXT,
+            reddit_name TEXT
         )"""
     )
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()]
+    if "reddit_name" not in cols:
+        conn.execute("ALTER TABLE users ADD COLUMN reddit_name TEXT")
     conn.commit()
     if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0 and BOOT_AUTH_FILE.exists():
         raw = BOOT_AUTH_FILE.read_text().strip()
@@ -849,12 +853,30 @@ def api_subinfo():
     return jsonify(sub_info())
 
 
+# --------------------------------------------------------------------------- reddit-name / mod-perm mapping
+def sub_mod_perms(reddit_name: str):
+    """Return the moderator permission list for u/<reddit_name> on r/<SUBREDDIT>, or None if not a mod."""
+    name = reddit_name.strip().lstrip("u/").lower()
+    st, mods = rget(f"/r/{SUBREDDIT}/about/moderators?raw_json=1")
+    if st != 200:
+        return None
+    for m in (mods.get("data") or {}).get("children") or []:
+        if (m.get("name") or "").lower() == name:
+            return m.get("mod_permissions") or []
+    return None
+
+
+def role_from_perms(perms) -> str:
+    pset = {p.lower() for p in (perms or []) if isinstance(p, str)}
+    return "admin" if ("all" in pset or "config" in pset) else "mod"
+
+
 # --------------------------------------------------------------------------- routes: console users (admin)
 @app.get("/api/users")
 @login_required(admin=True)
 def api_users():
     conn = db()
-    rows = conn.execute("SELECT id,username,role,active,created_at,last_login FROM users ORDER BY id").fetchall()
+    rows = conn.execute("SELECT id,username,role,active,created_at,last_login,reddit_name FROM users ORDER BY id").fetchall()
     conn.close()
     return jsonify({"ok": True, "items": [dict(r) for r in rows]})
 
@@ -866,23 +888,62 @@ def api_users_add():
     username = str(body.get("username", "")).strip()
     password = str(body.get("password", ""))
     role = str(body.get("role", "mod"))
+    reddit_name = str(body.get("reddit_name", "")).strip().lstrip("u/")
     if not username or len(username) < 2 or not password or len(password) < 8:
         return jsonify({"ok": False, "error": "username (>=2) and password (>=8) required"}), 400
-    if role not in ("admin", "mod"):
+    perms = None
+    if reddit_name:
+        perms = sub_mod_perms(reddit_name)
+        if perms is None:
+            return jsonify({"ok": False, "error": f"u/{reddit_name} is not a moderator of r/{SUBREDDIT}"}), 400
+        role = role_from_perms(perms)
+    elif role not in ("admin", "mod"):
         return jsonify({"ok": False, "error": "role must be admin or mod"}), 400
     conn = db()
     try:
         conn.execute(
-            "INSERT INTO users (username,password_hash,role,active,created_at) VALUES (?,?,?,1,?)",
-            (username, generate_password_hash(password), role, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())),
+            "INSERT INTO users (username,password_hash,role,active,created_at,reddit_name) VALUES (?,?,?,1,?,?)",
+            (username, generate_password_hash(password), role, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), reddit_name or None),
         )
         conn.commit()
     except sqlite3.IntegrityError:
         return jsonify({"ok": False, "error": "username exists"}), 409
     finally:
         conn.close()
-    log_action("console:add_user", f"{username}:{role}", True)
-    return jsonify({"ok": True})
+    log_action("console:add_user", f"{username}:{role}" + (f" reddit=u/{reddit_name} perms={','.join(perms or [])}" if reddit_name else ""), True)
+    return jsonify({"ok": True, "role": role, "reddit_name": reddit_name, "perms": perms or []})
+
+
+@app.post("/api/users/sync")
+@login_required(admin=True)
+def api_users_sync():
+    """Re-read r/<sub>/about/moderators and mirror each linked console user's role from it."""
+    st, mods = rget(f"/r/{SUBREDDIT}/about/moderators?raw_json=1")
+    if st != 200:
+        return jsonify({"ok": False, "error": f"could not read moderators (HTTP {st})"}), 502
+    perms_map = {
+        (m.get("name") or "").lower(): (m.get("mod_permissions") or [])
+        for m in ((mods.get("data") or {}).get("children") or [])
+    }
+    conn = db()
+    rows = conn.execute("SELECT id,username,reddit_name,role FROM users WHERE reddit_name IS NOT NULL AND reddit_name<>''").fetchall()
+    changed, disabled, unchanged = [], [], 0
+    for r in rows:
+        key = (r["reddit_name"] or "").lower()
+        if key not in perms_map:
+            conn.execute("UPDATE users SET active=0 WHERE id=?", (r["id"],))
+            disabled.append(r["username"])
+            continue
+        newrole = role_from_perms(perms_map[key])
+        if newrole != r["role"]:
+            conn.execute("UPDATE users SET role=? WHERE id=?", (newrole, r["id"]))
+            changed.append({"user": r["username"], "from": r["role"], "to": newrole})
+        else:
+            unchanged += 1
+    conn.commit()
+    conn.close()
+    log_action("console:sync_perms", f"changed={len(changed)} disabled={len(disabled)}", True)
+    return jsonify({"ok": True, "changed": changed, "disabled": disabled, "unchanged": unchanged})
 
 
 @app.post("/api/users/<int:uid>/password")
@@ -1037,12 +1098,14 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
     <div class="formrow">
       <input id="nu-name" placeholder="username" autocomplete="off">
       <input id="nu-pw" placeholder="password (>=8)" type="password" autocomplete="new-password">
-      <select id="nu-role"><option value="mod">mod</option><option value="admin">admin</option></select>
+      <input id="nu-reddit" placeholder="reddit name (copies mod perms)" autocomplete="off">
+      <select id="nu-role" title="used only when no reddit name is given"><option value="mod">mod</option><option value="admin">admin</option></select>
       <button class="primary" id="nu-add">Add user</button>
+      <button class="mini" id="us-sync">Sync mod perms</button>
       <span class="msg" id="nu-msg"></span>
     </div>
     <div id="us-list"></div>
-    <div class="meta">Mods can use every tab except Users. The account that bootstrapped from the console secret is an admin.</div>
+    <div class="meta">If a <b>reddit name</b> is given, the role is copied from r/glinet's moderator list (permission <code>all</code> or <code>config</code> → admin, otherwise mod) and the user must be a moderator of r/glinet. "Sync mod perms" re-reads the mod list: role updates follow their current permissions, and a console user who is no longer a mod gets disabled.</div>
   </div>
   <div class="card" id="users-denied" style="display:none"><div class="meta">Admin only — ask an admin for an account or a role change.</div></div>
 </section>
@@ -1231,10 +1294,11 @@ async function loadUsers(){
     const d=await api("/api/users");
     document.getElementById("us-status").textContent=d.items.length+" console user(s)";
     const box=document.getElementById("us-list"); box.textContent="";
-    const tb=el("table"); const hr=el("tr"); ["user","role","active","created","last login","actions"].forEach(h=>hr.appendChild(el("th","",h))); tb.appendChild(hr);
+    const tb=el("table"); const hr=el("tr"); ["user","reddit","role","active","created","last login","actions"].forEach(h=>hr.appendChild(el("th","",h))); tb.appendChild(hr);
     d.items.forEach(u=>{
       const tr=el("tr");
       tr.appendChild(el("td","",u.username));
+      tr.appendChild(el("td","",u.reddit_name?("u/"+u.reddit_name):""));
       const roleTd=el("td"); const sel=el("select"); ["admin","mod"].forEach(r=>{const o=el("option","",r); o.value=r; if(u.role===r)o.selected=true; sel.appendChild(o);});
       sel.onchange=async()=>{const r=await post("/api/users/"+u.id+"/role",{role:sel.value}); if(!r.ok){alert(r.error||JSON.stringify(r)); loadUsers();}};
       roleTd.appendChild(sel); tr.appendChild(roleTd);
@@ -1253,9 +1317,15 @@ async function loadUsers(){
 }
 document.getElementById("nu-add").onclick=async()=>{
   const msg=document.getElementById("nu-msg"); msg.className="msg"; msg.textContent="…";
-  try{const r=await post("/api/users",{username:document.getElementById("nu-name").value,password:document.getElementById("nu-pw").value,role:document.getElementById("nu-role").value});
-    if(r.ok){msg.className="msg ok"; msg.textContent="added"; document.getElementById("nu-name").value=""; document.getElementById("nu-pw").value=""; loadUsers();}
+  try{const r=await post("/api/users",{username:document.getElementById("nu-name").value,password:document.getElementById("nu-pw").value,reddit_name:document.getElementById("nu-reddit").value,role:document.getElementById("nu-role").value});
+    if(r.ok){msg.className="msg ok"; msg.textContent="added"+(r.role?" as "+r.role:"")+(r.perms&&r.perms.length?" (perms: "+r.perms.join(",")+")":""); document.getElementById("nu-name").value=""; document.getElementById("nu-pw").value=""; document.getElementById("nu-reddit").value=""; loadUsers();}
     else {msg.className="msg err"; msg.textContent=r.error||"failed";}}catch(e){msg.className="msg err"; msg.textContent=e.message;}
+};
+document.getElementById("us-sync").onclick=async()=>{
+  try{const r=await post("/api/users/sync",{});
+    if(!r.ok){alert(r.error||"failed");return;}
+    alert("mod perms synced: "+r.changed.length+" role change(s), "+r.disabled.length+" disabled (no longer mod), "+r.unchanged+" unchanged"); loadUsers();
+  }catch(e){alert(e.message);}
 };
 
 // ---- sync
