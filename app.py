@@ -8,12 +8,14 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import secrets as pysecrets
 import sqlite3
 import threading
 import time
 import urllib.parse
 from collections import deque
+from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
 
@@ -34,6 +36,11 @@ COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "0").lower() in _TRUTHY
 COOKIE_SAMESITE = os.environ.get("COOKIE_SAMESITE", "Lax") or "Lax"
 SESSION_HOURS = max(1, int(os.environ.get("SESSION_HOURS", "12") or 12))
 IDLE_TIMEOUT = max(60, int(os.environ.get("IDLE_TIMEOUT", "3600") or 3600))
+# Password policy: minimum length, required character classes, forced rotation age,
+# and how many previously used passwords may not be reused.)
+PW_MIN_LENGTH = int(os.environ.get("PW_MIN_LENGTH", "7") or 7)
+PW_MAX_AGE_DAYS = max(1, int(os.environ.get("PW_MAX_AGE_DAYS", "90") or 90))
+PW_HISTORY_KEEP = max(0, int(os.environ.get("PW_HISTORY_KEEP", "2") or 2))
 DB_PATH = os.environ.get("CONSOLE_DB", "/data/console.db")
 SECRET_FILE = Path(os.environ.get("SESSION_SECRET_FILE", "/data/session_secret"))
 BOOT_AUTH_FILE = Path(os.environ.get("WEBGUI_AUTH_FILE", "/run/secrets/webgui_auth"))
@@ -65,6 +72,102 @@ def db() -> sqlite3.Connection:
     return conn
 
 
+def _now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def pw_problems(pw: str) -> list[str]:
+    """Policy failures for a candidate password (empty list = acceptable).
+
+    Policy: minimum length, one capital letter, one lowercase letter and one
+    symbol (anything that is not a letter or digit).
+    """
+    problems = []
+    if len(pw) < PW_MIN_LENGTH:
+        problems.append(f"at least {PW_MIN_LENGTH} characters")
+    if not re.search(r"[A-Z]", pw):
+        problems.append("one capital letter")
+    if not re.search(r"[a-z]", pw):
+        problems.append("one lowercase letter")
+    if not re.search(r"[^A-Za-z0-9]", pw):
+        problems.append("one symbol")
+    return problems
+
+
+def pw_policy_text() -> str:
+    return (
+        f"{PW_MIN_LENGTH}+ characters with 1 capital letter, 1 lowercase letter and 1 symbol; "
+        f"may not reuse your last {PW_HISTORY_KEEP} passwords; must change every {PW_MAX_AGE_DAYS} days"
+    )
+
+
+def _parse_iso(ts):
+    if not ts:
+        return None
+    try:
+        return datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def pw_age_days(row) -> int | None:
+    """Whole days since the password was last set."""
+    dt = _parse_iso((row or {}).get("pw_set_at"))
+    if dt is None:
+        return None
+    return max(0, int((datetime.now(timezone.utc) - dt).total_seconds() // 86400))
+
+
+def pw_expired(row) -> bool:
+    age = pw_age_days(row)
+    return age is None or age >= PW_MAX_AGE_DAYS
+
+
+def pw_days_left(row) -> int:
+    age = pw_age_days(row)
+    return PW_MAX_AGE_DAYS if age is None else max(0, PW_MAX_AGE_DAYS - age)
+
+
+def _history_hashes(row) -> list:
+    try:
+        h = json.loads((row or {}).get("password_history") or "[]")
+    except (TypeError, ValueError):
+        return []
+    return [x for x in h if isinstance(x, str)] if isinstance(h, list) else []
+
+
+def pw_reused(uid: int, candidate: str) -> bool:
+    """True when candidate matches the current password or a recent one."""
+    row = user_row(uid=uid)
+    if not row:
+        return False
+    hashes = [row.get("password_hash")] + _history_hashes(row)[:PW_HISTORY_KEEP]
+    return any(h and check_password_hash(h, candidate) for h in hashes)
+
+
+def set_user_password(uid: int, new_pw: str):
+    """Validate policy and history, then store the new password. (ok, error)."""
+    problems = pw_problems(new_pw)
+    if problems:
+        return False, "password needs " + ", ".join(problems)
+    if pw_reused(uid, new_pw):
+        return False, f"cannot reuse one of your last {PW_HISTORY_KEEP} passwords"
+    row = user_row(uid=uid)
+    if not row:
+        return False, "user not found"
+    hist = ([row.get("password_hash")] + _history_hashes(row))[:PW_HISTORY_KEEP]
+    conn = db()
+    try:
+        conn.execute(
+            "UPDATE users SET password_hash=?, password_history=?, pw_set_at=? WHERE id=?",
+            (generate_password_hash(new_pw), json.dumps(hist), _now_iso(), uid),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return True, ""
+
+
 def init_db() -> None:
     conn = db()
     conn.execute(
@@ -76,20 +179,32 @@ def init_db() -> None:
             active INTEGER NOT NULL DEFAULT 1,
             created_at TEXT NOT NULL,
             last_login TEXT,
-            reddit_name TEXT
+            reddit_name TEXT,
+            pw_set_at TEXT,
+            password_history TEXT NOT NULL DEFAULT '[]'
         )"""
     )
     cols = [r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()]
     if "reddit_name" not in cols:
         conn.execute("ALTER TABLE users ADD COLUMN reddit_name TEXT")
+    if "pw_set_at" not in cols:
+        conn.execute("ALTER TABLE users ADD COLUMN pw_set_at TEXT")
+    if "password_history" not in cols:
+        conn.execute("ALTER TABLE users ADD COLUMN password_history TEXT NOT NULL DEFAULT '[]'")
+    # Start the rotation clock for accounts that predate this column: the day the
+    # account was created counts as the password's last change.
+    conn.execute(
+        "UPDATE users SET pw_set_at=? WHERE pw_set_at IS NULL OR pw_set_at=''",
+        (_now_iso(),),
+    )
     conn.commit()
     if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0 and BOOT_AUTH_FILE.exists():
         raw = BOOT_AUTH_FILE.read_text().strip()
         user, _, pw = raw.partition(":")
         if user and pw:
             conn.execute(
-                "INSERT INTO users (username, password_hash, role, active, created_at) VALUES (?,?,?,1,?)",
-                (user, generate_password_hash(pw), "admin", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())),
+                "INSERT INTO users (username, password_hash, role, active, created_at, pw_set_at) VALUES (?,?,?,?,?,?)",
+                (user, generate_password_hash(pw), "admin", _now_iso(), _now_iso()),
             )
             conn.commit()
     conn.close()
@@ -145,7 +260,7 @@ def current_user():
     return None
 
 
-def login_required(admin: bool = False):
+def login_required(admin: bool = False, allow_password_page: bool = False):
     def deco(fn):
         @wraps(fn)
         def wrapper(*a, **k):
@@ -156,6 +271,12 @@ def login_required(admin: bool = False):
                 return redirect("/login?timeout=1" if getattr(g, "session_timed_out", False) else "/login")
             if admin and u["role"] != "admin":
                 return jsonify({"ok": False, "error": "admin only"}), 403
+            if pw_expired(u) and not allow_password_page:
+                # Forced rotation: every other route sends them to the password page.
+                if request.path.startswith("/api/") or request.headers.get("Accept", "").startswith("application/json"):
+                    return jsonify({"ok": False, "error": f"password older than {PW_MAX_AGE_DAYS} days — change it at /account"}), 403
+                if request.path not in ("/account", "/logout"):
+                    return redirect(f"/account?forced={pw_days_left(u)}")
             g.user = u
             return fn(*a, **k)
 
@@ -777,8 +898,19 @@ def healthz():
 @app.get("/")
 @login_required()
 def _render_page(tab: str = "modqueue"):
+    row = user_row(uid=g.user["id"]) or g.user
+    age = pw_age_days(row)
     html = HTML.replace("__SUB__", SUBREDDIT).replace("__USER__", g.user["username"]).replace("__ROLE__", g.user["role"])
     html = html.replace("__ADMIN__", "1" if g.user["role"] == "admin" else "0").replace("__TAB__", tab)
+    html = html.replace("__PWMIN__", str(PW_MIN_LENGTH))
+    html = html.replace(
+        "__PWPOLICY__",
+        f"New password ({pw_policy_text()}):",
+    )
+    html = html.replace(
+        "__PWAGE__",
+        "?" if age is None else f"{age} d old · {pw_days_left(row)} d left",
+    )
     return Response(html, mimetype="text/html")
 
 
@@ -1171,14 +1303,126 @@ def role_from_perms(perms) -> str:
     return "admin" if ("all" in pset or "config" in pset) else "mod"
 
 
+# --------------------------------------------------------------------------- routes: own password
+ACCOUNT_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>r/glinet mod console · password</title>
+<style>
+:root{color-scheme:dark}
+body{margin:0;font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#12121a;color:#e6e6ef}
+header{display:flex;align-items:baseline;gap:12px;padding:14px 20px;background:#1a1a26;border-bottom:1px solid #2b2b3d;flex-wrap:wrap}
+h1{font-size:18px;margin:0}header .sub{font-size:12px;opacity:.6;margin-left:auto}
+.wrap{display:flex;justify-content:center;padding:24px}
+.card{background:#1a1a26;border:1px solid #2b2b3d;border-radius:10px;padding:22px 24px;width:420px;max-width:100%}
+h2{font-size:15px;margin:0 0 6px}
+.meta{font-size:12px;opacity:.7;margin-bottom:4px}
+label{display:block;font-size:12px;opacity:.75;margin:12px 0 4px}
+input{width:100%;background:#0e0e15;color:#e6e6ef;border:1px solid #34344c;border-radius:6px;padding:8px 10px;font:inherit}
+button{width:100%;margin-top:16px;padding:9px;border:none;border-radius:6px;background:#4b3fa8;color:#fff;cursor:pointer;font:inherit}
+button:hover{background:#5a4bc4}
+.msg{font-size:12px;margin-top:10px;min-height:16px}
+.msg.err{color:#ff8a9b}.msg.ok{color:#7fe0a8}
+.forced{border:1px solid #a1782f;background:#6b4d1f;border-radius:6px;padding:8px 10px;font-size:12px;margin-bottom:10px}
+.back{font-size:12px}
+@media (max-width:760px){.card{padding:14px}.wrap{padding:12px}}
+</style></head><body>
+<header><h1>r/glinet mod console</h1><span class="sub">{{ user }}</span></header>
+<div class="wrap"><form class="card" method="post" action="/account">
+<h2>Change your password</h2>
+<div class="meta">Signed in as <b>{{ user }}</b> ({{ role }}).</div>
+{% if forced %}<div class="forced">Your password is {{ age }} days old — it must be changed every {{ maxage }} days. Set a new one to keep using the console.</div>{% else %}<div class="meta">Last changed {{ age }} day(s) ago · {{ left }} day(s) until the next forced change.</div>{% endif %}
+<label for="cur">Current password</label><input id="cur" name="current" type="password" autocomplete="current-password" required>
+<label for="new">New password</label><input id="new" name="new" type="password" autocomplete="new-password" required>
+<label for="cfm">Repeat new password</label><input id="cfm" name="confirm" type="password" autocomplete="new-password" required>
+<button type="submit">Change password</button>
+<div class="msg {% if err %}err{% endif %}">{{ message }}</div>
+<div class="meta">Policy: {{ policy }}</div>
+<a class="back" href="/">← back to the console</a>
+</form></div></body></html>"""
+
+
+@app.route("/account", methods=["GET", "POST"])
+@login_required(allow_password_page=True)
+def account_page():
+    row = user_row(uid=g.user["id"]) or g.user
+    forced = request.args.get("forced") is not None or bool(request.args.get("forced") == "")
+    age = pw_age_days(row)
+    message = ""
+    err = False
+    if request.method == "POST":
+        current = request.form.get("current") or ""
+        new = request.form.get("new") or ""
+        confirm = request.form.get("confirm") or ""
+        if not check_password_hash(row["password_hash"], current):
+            message, err = "current password is wrong", True
+        elif new != confirm:
+            message, err = "the two new passwords do not match", True
+        else:
+            ok, why = set_user_password(g.user["id"], new)
+            if ok:
+                log_action("console:change_own_password", g.user["username"], True)
+                session.clear()
+                session["uid"] = g.user["id"]
+                session["last_seen"] = int(time.time())
+                session.permanent = True
+                return render_template_string(
+                    ACCOUNT_HTML,
+                    user=g.user["username"],
+                    role=g.user["role"],
+                    forced=False,
+                    age=0,
+                    left=PW_MAX_AGE_DAYS,
+                    maxage=PW_MAX_AGE_DAYS,
+                    policy=pw_policy_text(),
+                    message="password changed — sign in again with it",
+                    err=False,
+                )
+            message, err = why, True
+    return render_template_string(
+        ACCOUNT_HTML,
+        user=g.user["username"],
+        role=g.user["role"],
+        forced=forced,
+        age=age if age is not None else "?",
+        left=pw_days_left(row),
+        maxage=PW_MAX_AGE_DAYS,
+        policy=pw_policy_text(),
+        message=message,
+        err=err,
+    )
+
+
+@app.post("/api/me/password")
+@login_required()
+def api_change_password():
+    body = request.get_json(silent=True) or {}
+    current = str(body.get("current", ""))
+    new = str(body.get("new", ""))
+    row = user_row(uid=g.user["id"]) or g.user
+    if not check_password_hash(row["password_hash"], current):
+        return jsonify({"ok": False, "error": "current password is wrong"}), 400
+    ok, why = set_user_password(g.user["id"], new)
+    log_action("console:change_own_password", g.user["username"], ok)
+    if not ok:
+        return jsonify({"ok": False, "error": why}), 400
+    return jsonify({"ok": True, "days_left": PW_MAX_AGE_DAYS})
+
+
 # --------------------------------------------------------------------------- routes: console users (admin)
 @app.get("/api/users")
 @login_required(admin=True)
 def api_users():
     conn = db()
-    rows = conn.execute("SELECT id,username,role,active,created_at,last_login,reddit_name FROM users ORDER BY id").fetchall()
+    rows = conn.execute(
+        "SELECT id,username,role,active,created_at,last_login,reddit_name,pw_set_at FROM users ORDER BY id"
+    ).fetchall()
     conn.close()
-    return jsonify({"ok": True, "items": [dict(r) for r in rows]})
+    items = []
+    for r in rows:
+        d = dict(r)
+        d["pw_age_days"] = pw_age_days(d)
+        d["pw_expired"] = pw_expired(d)
+        items.append(d)
+    return jsonify({"ok": True, "policy": pw_policy_text(), "max_age_days": PW_MAX_AGE_DAYS, "items": items})
 
 
 @app.post("/api/users")
@@ -1189,8 +1433,12 @@ def api_users_add():
     password = str(body.get("password", ""))
     role = str(body.get("role", "mod"))
     reddit_name = str(body.get("reddit_name", "")).strip().lstrip("u/")
-    if not username or len(username) < 2 or not password or len(password) < 8:
-        return jsonify({"ok": False, "error": "username (>=2) and password (>=8) required"}), 400
+    problems = pw_problems(password)
+    if not username or len(username) < 2 or problems:
+        why = ("username (>=2) and " if not username or len(username) < 2 else "") + (
+            "password needs " + ", ".join(problems) if problems else ""
+        )
+        return jsonify({"ok": False, "error": why.strip() or "username and password required"}), 400
     perms = None
     if reddit_name:
         perms = sub_mod_perms(reddit_name)
@@ -1202,8 +1450,8 @@ def api_users_add():
     conn = db()
     try:
         conn.execute(
-            "INSERT INTO users (username,password_hash,role,active,created_at,reddit_name) VALUES (?,?,?,1,?,?)",
-            (username, generate_password_hash(password), role, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), reddit_name or None),
+            "INSERT INTO users (username,password_hash,role,active,created_at,reddit_name,pw_set_at) VALUES (?,?,?,?,?,?,1)",
+            (username, generate_password_hash(password), role, _now_iso(), reddit_name or None, _now_iso()),
         )
         conn.commit()
     except sqlite3.IntegrityError:
@@ -1251,16 +1499,12 @@ def api_users_sync():
 def api_users_pw(uid):
     body = request.get_json(silent=True) or {}
     pw = str(body.get("password", ""))
-    if len(pw) < 8:
-        return jsonify({"ok": False, "error": "password >= 8"}), 400
-    conn = db()
-    r = conn.execute("UPDATE users SET password_hash=? WHERE id=?", (generate_password_hash(pw), uid))
-    conn.commit()
-    conn.close()
-    if not r.rowcount:
-        return jsonify({"ok": False, "error": "not found"}), 404
+    ok, why = set_user_password(uid, pw)
+    if not ok:
+        code = 404 if why == "user not found" else 400
+        return jsonify({"ok": False, "error": why}), code
     log_action("console:set_password", str(uid), True)
-    return jsonify({"ok": True})
+    return jsonify({"ok": True, "policy": pw_policy_text()})
 
 
 @app.post("/api/users/<int:uid>/role")
@@ -1401,9 +1645,10 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
 }
 </style></head>
 <body>
-<header><h1>r/glinet mod console</h1><span id="who">__SUB__ · signed in as <b>__USER__</b> (__ROLE__)</span>
+<header><h1>r/glinet mod console</h1><span id="who">__SUB__ · signed in as <b>__USER__</b> (__ROLE__) · password __PWAGE__</span>
 <a class="mini" href="/">Home</a>
 <a class="mini" id="admin-options" href="/users" style="display:none">Admin options</a>
+<a class="mini" href="/account">Password</a>
 <form method="post" action="/logout" style="margin:0"><button class="mini" type="submit">Sign out</button></form></header>
 <nav>
   <button data-tab="modqueue" class="on">Mod queue</button>
@@ -1457,13 +1702,14 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
     <div class="row"><div class="meta" id="us-status">loading…</div></div>
     <div class="formrow">
       <input id="nu-name" placeholder="username" autocomplete="off">
-      <input id="nu-pw" placeholder="password (>=8)" type="password" autocomplete="new-password">
+      <input id="nu-pw" placeholder="password: __PWMIN__+ chars, 1 capital, 1 letter, 1 symbol" type="password" autocomplete="new-password">
       <input id="nu-reddit" placeholder="reddit name (copies mod perms)" autocomplete="off">
       <select id="nu-role" title="used only when no reddit name is given"><option value="mod">mod</option><option value="admin">admin</option></select>
       <button class="primary" id="nu-add">Add user</button>
       <button class="mini" id="us-sync">Sync mod perms</button>
       <span class="msg" id="nu-msg"></span>
     </div>
+    <div class="meta" id="us-policy"></div>
     <div id="us-list"></div>
     <div class="meta">If a <b>reddit name</b> is given, the role is copied from r/glinet's moderator list (permission <code>all</code> or <code>config</code> → admin, otherwise mod) and the user must be a moderator of r/glinet. "Sync mod perms" re-reads the mod list: role updates follow their current permissions, and a console user who is no longer a mod gets disabled.</div>
   </div>
@@ -1753,7 +1999,8 @@ async function loadUsers(){
     const d=await api("/api/users");
     document.getElementById("us-status").textContent=d.items.length+" console user(s)";
     const box=document.getElementById("us-list"); box.textContent="";
-    const tb=el("table"); const hr=el("tr"); ["user","reddit","role","active","created","last login","actions"].forEach(h=>hr.appendChild(el("th","",h))); tb.appendChild(hr);
+    document.getElementById("us-policy").textContent=d.policy?("Policy: "+d.policy+" · max age "+(d.max_age_days||"?")+" days"):"";
+    const tb=el("table"); const hr=el("tr"); ["user","reddit","role","active","created","last login","pw age","actions"].forEach(h=>hr.appendChild(el("th","",h))); tb.appendChild(hr);
     d.items.forEach(u=>{
       const tr=el("tr");
       tr.appendChild(el("td","",u.username));
@@ -1764,9 +2011,10 @@ async function loadUsers(){
       tr.appendChild(el("td","",u.active?"yes":"no"));
       tr.appendChild(el("td","",u.created_at||""));
       tr.appendChild(el("td","",u.last_login||"never"));
+      const pwTd=el("td","",u.pw_age_days==null?"?":u.pw_age_days+" d"); if(u.pw_expired)pwTd.className="tag r"; tr.appendChild(pwTd);
       const act=el("td");
       const b1=el("button","mini",u.active?"Disable":"Enable"); b1.onclick=async()=>{const r=await post("/api/users/"+u.id+"/active",{active:!u.active}); if(!r.ok)alert(r.error||JSON.stringify(r)); loadUsers();};
-      const b2=el("button","mini","Reset pw"); b2.onclick=async()=>{const pw=prompt("New password (>=8):",""); if(pw===null)return; const r=await post("/api/users/"+u.id+"/password",{password:pw}); if(!r.ok)alert(r.error||JSON.stringify(r)); else alert("password set");};
+      const b2=el("button","mini","Reset pw"); b2.onclick=async()=>{const pw=prompt("__PWPOLICY__",""); if(pw===null)return; const r=await post("/api/users/"+u.id+"/password",{password:pw}); if(!r.ok)alert(r.error||JSON.stringify(r)); else alert("password set ("+(r.policy||"")+")");};
       const b3=el("button","mini","Delete"); b3.onclick=async()=>{if(!confirm("Delete user "+u.username+"?"))return; const r=await api("/api/users/"+u.id,{method:"DELETE"}); if(!r.ok)alert(r.error||JSON.stringify(r)); loadUsers();};
       act.appendChild(b1); act.appendChild(b2); act.appendChild(b3); tr.appendChild(act);
       tb.appendChild(tr);
