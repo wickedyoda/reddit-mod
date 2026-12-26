@@ -884,6 +884,7 @@ button:hover{background:#5a4bc4}
 .foot{font-size:11px;opacity:.5;margin-top:14px}
 </style></head>
 <body>
+<div id="item-pane" aria-live="polite"></div>
 <header><h1>r/glinet mod console</h1><span class="sub">moderation &amp; wiki sync</span></header>
 <div class="wrap"><form class="card" method="post" action="/login">
 <h2>Sign in</h2><div class="sub">Use your console account (ask an admin if you don't have one).</div>
@@ -1354,6 +1355,42 @@ def role_from_perms(perms) -> str:
     return "admin" if ("all" in pset or "config" in pset) else "mod"
 
 
+@app.get("/api/item/<fullname>")
+@login_required()
+def api_item(fullname: str):
+    """Fetch one post/comment for the console's right-side preview pane.
+
+    Validates the fullname shape, asks Reddit for /api/info and returns a small
+    normalised projection (never credential material)."""
+    if not re.fullmatch(r"(t1|t3)_[A-Za-z0-9]+", fullname):
+        return jsonify({"ok": False, "error": "invalid item id"}), 400
+    st, j = rget(f"/api/info?id={urllib.parse.quote(fullname)}&raw_json=1")
+    if st != 200:
+        return jsonify({"ok": False, "status": st, "error": str(j)[:200]}), 502
+    children = ((j.get("data") or {}).get("children") or []) if isinstance(j, dict) else []
+    if not children:
+        return jsonify({"ok": False, "error": "item not found"}), 404
+    d = children[0].get("data", {})
+    item = {
+        "kind": children[0].get("kind") or ("t1" if fullname.startswith("t1") else "t3"),
+        "id": d.get("name") or fullname,
+        "title": d.get("title") or "",
+        "body": (d.get("selftext") if d.get("selftext") is not None else d.get("body")) or "",
+        "author": d.get("author"),
+        "created_utc": d.get("created_utc"),
+        "edited_utc": (int(d["edited"]) if isinstance(d.get("edited"), (int, float)) and not isinstance(d.get("edited"), bool) and d.get("edited") else None),
+        "score": d.get("score"),
+        "num_comments": d.get("num_comments"),
+        "num_reports": d.get("num_reports"),
+        "permalink": "https://www.reddit.com" + (d.get("permalink") or ""),
+        "locked": bool(d.get("locked")),
+        "removed_by_category": d.get("removed_by_category"),
+        "subreddit": d.get("subreddit"),
+        "link_title": d.get("link_title") or "",
+    }
+    return jsonify({"ok": True, "item": item})
+
+
 # --------------------------------------------------------------------------- routes: own password
 ACCOUNT_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>r/glinet mod console · password</title>
@@ -1645,6 +1682,11 @@ td,th{border-bottom:1px solid #2b2b3d;padding:5px 8px;text-align:left;vertical-a
 .row{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
 button.primary{background:#4b3fa8;border:none;color:#fff;border-radius:6px;padding:7px 14px;cursor:pointer}
 #mq-cats{gap:6px}
+#item-pane{position:fixed;top:0;right:0;height:100vh;width:min(430px,100vw);background:#1a1a26;border-left:1px solid #2b2b3d;box-shadow:-8px 0 24px rgba(0,0,0,.45);z-index:60;display:none;overflow-y:auto;padding:14px 16px 40px}
+#item-pane.on{display:block}
+#item-pane .card{margin-bottom:10px}
+#item-close{float:right;background:#232336;color:#dcdcf0;border:1px solid #34344c;border-radius:6px;padding:4px 10px;cursor:pointer}
+@media (max-width:760px){#item-pane{width:100vw;border-left:none}}
 #mm-body{display:flex;gap:12px;align-items:flex-start}
 #mm-list{flex:0 0 340px;width:340px;max-width:340px;min-width:0;max-height:calc(100vh - 160px);overflow-y:auto}
 #mm-right{flex:1 1 auto;min-width:0}
@@ -2155,6 +2197,62 @@ document.getElementById("mi-send").onclick=async()=>{
 
 if(!ADMIN) document.getElementById("nav-users").textContent="Users (admin only)";
 if(INITIAL_TAB && INITIAL_TAB!=="modqueue"){const tb=document.querySelector('nav button[data-tab="'+INITIAL_TAB+'"]'); if(tb) tb.click();}
+// ---- right-side item preview pane (click a reddit comment/post link)
+let IP_CUR=null;
+function ipEsc(t){const d=document.createElement("div"); d.textContent=t==null?"":String(t); return d.innerHTML;}
+async function ipLoad(fullname){
+  const pane=document.getElementById("item-pane");
+  pane.classList.add("on"); IP_CUR=fullname;
+  pane.innerHTML='<div class="card"><div class="meta">loading…</div></div>';
+  try{
+    const d=await api("/api/item/"+encodeURIComponent(fullname));
+    if(!d.ok){pane.innerHTML='<div class="card"><div class="meta error">error: '+ipEsc(d.error)+'</div></div>'+ipBar();return;}
+    const it=d.item||{};
+    const title=(it.kind==="t1"?"[comment] ":"[post] ")+(it.title||(it.link_title?"on: "+it.link_title:"(untitled)"));
+    let h='<div class="card"><button id="item-close" title="close">✕</button>';
+    h+='<h3>'+ipEsc(title)+'</h3>';
+    h+='<div class="meta">u/'+ipEsc(it.author)+' · '+ago(it.created_utc)+(it.edited_utc?" · edited "+ago(it.edited_utc):"")+' · score '+ipEsc(it.score)+(it.num_comments!=null?" · "+it.num_comments+" comments":"")+(it.removed_by_category?" · removed: "+ipEsc(it.removed_by_category):"")+(it.locked?" · locked":"")+'</div>';
+    if(it.body) h+='<div class="body">'+ipEsc(String(it.body).slice(0,4000))+'</div>';
+    if(it.permalink) h+='<div class="meta"><a href="'+ipEsc(it.permalink)+'" target="_blank" rel="noopener">open on Reddit</a></div>';
+    h+='</div>';
+    h+='<div class="card"><div class="meta">Moderate this item</div><div class="btns" id="ip-tools"></div><div class="msg" id="ip-msg"></div></div>';
+    pane.innerHTML=h+ipBar();
+    document.getElementById("item-close").onclick=ipClose;
+    const tools=document.getElementById("ip-tools"), msg=document.getElementById("ip-msg");
+    if(REASONS.length){
+      const rs=document.createElement("select"); const o0=document.createElement("option"); o0.value=""; o0.textContent="removal reason…"; rs.appendChild(o0);
+      REASONS.forEach(r=>{const o=document.createElement("option"); o.value=r.id; o.textContent=r.title||r.id; rs.appendChild(o);});
+      tools.appendChild(rs);
+    }
+    function mk(label,cls,fn){const b=document.createElement("button"); b.className=cls; b.textContent=label; b.onclick=async()=>{b.disabled=true; msg.className="msg"; msg.textContent="…"; try{await fn();}catch(e){msg.className="msg err"; msg.textContent=e.message;} b.disabled=false;}; return b;}
+    function refreshed(){if(r.ok){setTimeout(ipLoad,600); if(document.getElementById("tab-modqueue").classList.contains("on"))loadMQ();}}
+    tools.appendChild(mk("Approve","ok",async()=>{const r=await post("/api/moderate",{id:it.id,action:"approve"}); msg.className="msg "+(r.ok?"ok":"err"); msg.textContent=r.ok?"approved":"failed: "+JSON.stringify(r.errors||r); refreshed();}));
+    tools.appendChild(mk("Deny (remove)","bad",async()=>{const b={id:it.id,action:"remove"}; const rs=tools.querySelector("select"); if(rs&&rs.value)b.reason_id=rs.value; const r=await post("/api/moderate",b); msg.className="msg "+(r.ok?"ok":"err"); msg.textContent=r.ok?"removed":"failed: "+JSON.stringify(r.errors||r); if(r.ok){setTimeout(ipLoad,600); if(document.getElementById("tab-modqueue").classList.contains("on"))loadMQ();}}));
+    tools.appendChild(mk("Spam","bad",async()=>{const r=await post("/api/moderate",{id:it.id,action:"spam"}); msg.className="msg "+(r.ok?"ok":"err"); msg.textContent=r.ok?"spammed":"failed: "+JSON.stringify(r.errors||r); if(r.ok){setTimeout(ipLoad,600); if(document.getElementById("tab-modqueue").classList.contains("on"))loadMQ();}}));
+    if(document.getElementById("tab-modqueue").classList.contains("on")){/* keep drawer over the queue */}
+  }catch(e){pane.innerHTML='<div class="card"><div class="meta error">error: '+ipEsc(e.message)+'</div></div>'+ipBar();}
+}
+function ipBar(){return '<div class="meta" style="opacity:.6">esc or ✕ to close</div>';}
+function ipClose(){document.getElementById("item-pane").classList.remove("on"); IP_CUR=null;}
+document.addEventListener("keydown",e=>{if(e.key==="Escape")ipClose();});
+document.addEventListener("click",e=>{
+  const a=e.target&&e.target.closest?e.target.closest("a"):null;
+  if(!a||!a.href)return;
+  if(a.closest("#item-pane"))return; // links inside the drawer behave like normal links
+  if(e.metaKey||e.ctrlKey||e.shiftKey||e.button!==0)return; // let ctrl/cmd-click open normally
+  let m;try{m=new URL(a.href,location.origin);}catch(_){return;}
+  if(!/(^|\.)reddit\.com$/.test(m.hostname))return;
+  const seg=m.pathname.split("/").filter(Boolean);
+  const ci=seg.indexOf("comments");
+  if(ci<0)return;
+  let fid=null;
+  for(let i=seg.length-1;i>ci;i--){if(/^t[13]_[A-Za-z0-9]+$/.test(seg[i])){fid=seg[i];break;}}
+  if(!fid&&seg.length>ci+1) fid="t3_"+seg[ci+1];
+  if(!fid)return;
+  e.preventDefault();
+  ipLoad(fid);
+},true);
+
 loadMeta().then(()=>loadMQ()); loadSync(); loadRules();
 setInterval(()=>{if(document.getElementById("tab-modqueue").classList.contains("on"))loadMQ(); if(document.getElementById("tab-sync").classList.contains("on"))loadSync();},30000);
 </script></body></html>"""
