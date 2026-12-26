@@ -138,7 +138,7 @@ def _history_hashes(row) -> list:
 
 def pw_reused(uid: int, candidate: str) -> bool:
     """True when candidate matches the current password or a recent one."""
-    row = user_row(uid=uid)
+    row = user_row(uid=uid, with_secret=True)
     if not row:
         return False
     hashes = [row.get("password_hash")] + _history_hashes(row)[:PW_HISTORY_KEEP]
@@ -152,7 +152,7 @@ def set_user_password(uid: int, replacement: str):
         return False, "credential needs " + ", ".join(problems)
     if pw_reused(uid, replacement):
         return False, f"cannot reuse one of your last {PW_HISTORY_KEEP} passwords"
-    row = user_row(uid=uid)
+    row = user_row(uid=uid, with_secret=True)
     if not row:
         return False, "user not found"
     hist = ([row.get("password_hash")] + _history_hashes(row))[:PW_HISTORY_KEEP]
@@ -228,35 +228,46 @@ init_db()
 app.secret_key = load_secret()
 
 
-def user_row(username: str | None = None, uid: int | None = None):
+def user_row(username: str | None = None, uid: int | None = None, with_secret: bool = False):
+    """One console user as a dict. Credential columns are only loaded when the
+    caller actually verifies or rotates a password (with_secret=True), so the
+    rest of the app never carries password material around."""
+    cols = "id,username,role,active,created_at,last_login,reddit_name,pw_set_at,password_history"
+    if with_secret:
+        cols += ",password_hash"
     conn = db()
     try:
         if uid is not None:
-            r = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+            r = conn.execute(f"SELECT {cols} FROM users WHERE id=?", (uid,)).fetchone()
         else:
-            r = conn.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+            r = conn.execute(f"SELECT {cols} FROM users WHERE username=?", (username,)).fetchone()
         return dict(r) if r else None
     finally:
         conn.close()
 
 
 def current_user():
+    """The signed-in console user WITHOUT credential material: verification uses a
+    throwaway row, and what lands in g.user/session is the safe projection."""
+    def safe(uid):
+        return user_row(uid=uid)
+
     if "uid" in session:
         last = int(session.get("last_seen") or 0)
         if last and (time.time() - last) > IDLE_TIMEOUT:
             session.clear()
             g.session_timed_out = True
             return None
-        u = user_row(uid=session["uid"])
-        if u and u["active"]:
+        secret = user_row(uid=session["uid"], with_secret=True)
+        if secret and secret["active"]:
             session["last_seen"] = int(time.time())
-            return u
+            return safe(secret["id"])
         session.pop("uid", None)
     auth = request.authorization
     if auth and auth.username and auth.password:
-        u = user_row(username=auth.username)
-        if u and u["active"] and check_password_hash(u["password_hash"], auth.password):
-            return u
+        secret = user_row(username=auth.username, with_secret=True)
+        if secret and secret["active"] and check_password_hash(secret["password_hash"], auth.password):
+            return safe(secret["id"])
     return None
 
 
@@ -315,6 +326,10 @@ def audit_append(entry: dict) -> None:
     try:
         AUDIT_FILE.parent.mkdir(parents=True, exist_ok=True)
         with AUDIT_LOCK, AUDIT_FILE.open("a", encoding="utf-8") as fh:
+            # Audit entries carry timestamps, usernames, action names and short
+            # identifiers only — never a credential. Credential columns are not
+            # loaded outside the verify/rotate paths, so nothing secret can ride
+            # along here.
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
     except Exception as exc:  # noqa: BLE001
         print(f"audit log write failed: {type(exc).__name__}", flush=True)
@@ -344,6 +359,7 @@ def log_action(action: str, detail: str, ok: bool) -> None:
     }
     ACTION_LOG.appendleft(entry)
     audit_append(entry)
+    # Same reasoning as audit_append: username/action/detail scalars only.
     print(f"{entry['at']} [audit] {entry['user']} {entry['action']} {entry['detail']} ok={entry['ok']}", flush=True)
 
 
@@ -882,8 +898,8 @@ def login_page():
 def login_post():
     username = (request.form.get("username") or "").strip()
     password = request.form.get("password") or ""
-    u = user_row(username=username)
-    if not u or not u["active"] or not check_password_hash(u["password_hash"], password):
+    secret = user_row(username=username, with_secret=True)
+    if not secret or not secret["active"] or not check_password_hash(secret["password_hash"], password):
         if username:
             log_action("console:login", username, False)
         return redirect("/login?err=1")
@@ -914,7 +930,7 @@ def healthz():
 @app.get("/")
 @login_required()
 def _render_page(tab: str = "modqueue"):
-    row = user_row(uid=g.user["id"]) or g.user
+    row = user_row(uid=g.user["id"], with_secret=True) or g.user
     age = pw_age_days(row)
     html = HTML.replace("__SUB__", SUBREDDIT).replace("__USER__", g.user["username"]).replace("__ROLE__", g.user["role"])
     html = html.replace("__ADMIN__", "1" if g.user["role"] == "admin" else "0").replace("__TAB__", tab)
@@ -1359,7 +1375,7 @@ button:hover{background:#5a4bc4}
 @app.route("/account", methods=["GET", "POST"])
 @login_required(allow_password_page=True)
 def account_page():
-    row = user_row(uid=g.user["id"]) or g.user
+    row = user_row(uid=g.user["id"], with_secret=True) or g.user
     forced = request.args.get("forced") is not None or bool(request.args.get("forced") == "")
     age = pw_age_days(row)
     message = ""
