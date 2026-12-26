@@ -9,7 +9,10 @@ Docker container on docker2: `http://10.0.86.12:8088` (LAN) and
 - **Wiki sync** — mirrors `wickedyoda/glinet-wiki` → `reddit-wiki/` into the subreddit wiki
   (`index` and `index/pages/<slug>`, edit reason `Sync from github.com/wickedyoda/glinet-wiki`),
   every 900 s in a background thread, with a **Sync now** button and a live log tail.
-- **Mod queue** — live `/r/glinet/about/modqueue`: Approve · Remove (with **removal reason
+- **Mod queue** — the five Reddit mod-tool categories as tabs: **Needs Review**
+  (`about/modqueue`) · **Reported** (`about/reports`) · **Removed** (`about/spam`) ·
+  **Edited** (`about/edited`, shows the edit time) · **Unmoderated**
+  (`about/unmoderated`). Every item: Approve · Remove (with **removal reason
   picker**) · Spam · Lock/Unlock · Ignore reports · **Ban author** · **post flair** picker.
 - **User actions** — ban (reason/note/duration/ban message), unban, mute, unmute, approve
   contributor.
@@ -61,7 +64,7 @@ The access token is refreshed automatically (~24 h) and cached in `/data/token.j
 
 ## API (all JSON, auth required unless noted)
 
-`GET /healthz` · `GET /api/status` · `POST /api/sync` · `GET /api/modqueue` ·
+`GET /healthz` · `GET /api/status` · `POST /api/sync` · `GET /api/modqueue?category=needs_review|reported|removed|edited|unmoderated` ·
 `GET /api/modlog` · `POST /api/moderate` (`approve|remove|spam|lock|unlock|ignore_reports`,
 optional `reason_id` / `mod_note`) · `GET /api/removalreasons` · `GET|POST /api/flairs` · `GET /api/rules` · `POST /api/rules/add` · `POST /api/rules/update` · `POST /api/rules/remove` ·
 `POST /api/useraction` (`ban|unban|mute|unmute|approve_user`) · `GET /api/modmail` ·
