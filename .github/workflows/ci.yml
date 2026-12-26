@@ -28,6 +28,18 @@ jobs:
         run: python -m py_compile app.py wiki_sync.py reddit_api.py
       - name: Pip check
         run: pip check
+      - name: Guard against tracked secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          bad=$(git ls-files | grep -E '(^|/)secrets/|(^|/)[.]env($|[.])|(^|/)token[.]json$|[.]pem$|[.]key$' \
+            | grep -v -x '.env.example' || true)
+          if [ -n "$bad" ]; then
+            echo '::error::Secret-bearing paths are tracked in git:'
+            printf '%s\n' "$bad"
+            exit 1
+          fi
+          echo 'no secret-bearing paths tracked'
 
   gitleaks:
     name: gitleaks
