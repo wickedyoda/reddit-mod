@@ -228,22 +228,36 @@ init_db()
 app.secret_key = load_secret()
 
 
-SAFE_USER_COLUMNS = "id,username,role,active,created_at,last_login,reddit_name,pw_set_at"
-SECRET_USER_COLUMNS = SAFE_USER_COLUMNS + ",password_hash,password_history"
-
-
 def user_row(username: str | None = None, uid: int | None = None, with_secret: bool = False):
     """One console user as a dict. The default projection carries NO credential
     material — neither the hash nor the reuse-history hashes — so g.user, the
     templates, JSON responses and the audit trail never see password data. Only
-    the verify/rotate paths ask for it (with_secret=True)."""
-    cols = SECRET_USER_COLUMNS if with_secret else SAFE_USER_COLUMNS
+    the verify/rotate paths ask for it (with_secret=True). Column lists are fixed
+    literals (never built from input) so no query is string-constructed."""
     conn = db()
     try:
-        if uid is not None:
-            r = conn.execute("SELECT " + cols + " FROM users WHERE id=?", (uid,)).fetchone()
+        if with_secret:
+            if uid is not None:
+                r = conn.execute(
+                    "SELECT id,username,role,active,created_at,last_login,reddit_name,pw_set_at,password_hash,password_history FROM users WHERE id=?",
+                    (uid,),
+                ).fetchone()
+            else:
+                r = conn.execute(
+                    "SELECT id,username,role,active,created_at,last_login,reddit_name,pw_set_at,password_hash,password_history FROM users WHERE username=?",
+                    (username,),
+                ).fetchone()
         else:
-            r = conn.execute("SELECT " + cols + " FROM users WHERE username=?", (username,)).fetchone()
+            if uid is not None:
+                r = conn.execute(
+                    "SELECT id,username,role,active,created_at,last_login,reddit_name,pw_set_at FROM users WHERE id=?",
+                    (uid,),
+                ).fetchone()
+            else:
+                r = conn.execute(
+                    "SELECT id,username,role,active,created_at,last_login,reddit_name,pw_set_at FROM users WHERE username=?",
+                    (username,),
+                ).fetchone()
         return dict(r) if r else None
     finally:
         conn.close()
