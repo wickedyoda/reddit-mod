@@ -136,9 +136,24 @@ Everything goes to the container log (`docker logs -f reddit-mod`):
 
 Responsive layout for phones (≤760 px): stacked modmail thread/list and profile panel, full-width form fields, wrapping nav/buttons, scrollable tables, and long strings (sync status, message bodies) wrap instead of overflowing.
 
+## Console password policy
+
+Every console account follows the same rules (env-tunable: `PW_MIN_LENGTH`, `PW_MAX_AGE_DAYS`,
+`PW_HISTORY_KEEP`):
+
+- **7+ characters** with **1 capital letter**, **1 lowercase letter** and **1 symbol** — enforced when an
+  admin adds a user or resets one (`POST /api/users`, `POST /api/users/<id>/password`).
+- **Rotation:** passwords older than **90 days** are rejected everywhere except the change page —
+  the console redirects to `/account` (API calls get HTTP 403 telling you to change it there).
+- **No reuse:** a new password may not match the current one or either of the **last 2** passwords.
+  Recent hashes live in `users.password_history` (JSON); only werkzeug hashes are stored, never plaintext.
+- Self-service change at `/account` (or `POST /api/me/password` with `{current,new}`), which requires the
+  current password and restarts the rotation clock. The header shows how old your password is and how many
+  days are left; the Users table shows each account's password age.
+
 ## Security checks (run on every PR, required before merge; build-image waits for all of them)
 
-- `verify` — pip install, py_compile, pip check
+- `verify` — pip install, py_compile, pip check, tracked-secrets guard
 - `gitleaks` — secret scan (full history)
 - `pip-audit` — known CVEs in requirements.txt
 - `bandit` — Python static security analysis (medium+ severity)
