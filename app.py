@@ -76,20 +76,20 @@ def _now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
-def pw_problems(pw: str) -> list[str]:
+def pw_problems(candidate: str) -> list[str]:
     """Policy failures for a candidate password (empty list = acceptable).
 
     Policy: minimum length, one capital letter, one lowercase letter and one
     symbol (anything that is not a letter or digit).
     """
     problems = []
-    if len(pw) < PW_MIN_LENGTH:
+    if len(candidate) < PW_MIN_LENGTH:
         problems.append(f"at least {PW_MIN_LENGTH} characters")
-    if not re.search(r"[A-Z]", pw):
+    if not re.search(r"[A-Z]", candidate):
         problems.append("one capital letter")
-    if not re.search(r"[a-z]", pw):
+    if not re.search(r"[a-z]", candidate):
         problems.append("one lowercase letter")
-    if not re.search(r"[^A-Za-z0-9]", pw):
+    if not re.search(r"[^A-Za-z0-9]", candidate):
         problems.append("one symbol")
     return problems
 
@@ -145,12 +145,12 @@ def pw_reused(uid: int, candidate: str) -> bool:
     return any(h and check_password_hash(h, candidate) for h in hashes)
 
 
-def set_user_password(uid: int, new_pw: str):
+def set_user_password(uid: int, replacement: str):
     """Validate policy and history, then store the new password. (ok, error)."""
-    problems = pw_problems(new_pw)
+    problems = pw_problems(replacement)
     if problems:
-        return False, "password needs " + ", ".join(problems)
-    if pw_reused(uid, new_pw):
+        return False, "credential needs " + ", ".join(problems)
+    if pw_reused(uid, replacement):
         return False, f"cannot reuse one of your last {PW_HISTORY_KEEP} passwords"
     row = user_row(uid=uid)
     if not row:
@@ -160,7 +160,7 @@ def set_user_password(uid: int, new_pw: str):
     try:
         conn.execute(
             "UPDATE users SET password_hash=?, password_history=?, pw_set_at=? WHERE id=?",
-            (generate_password_hash(new_pw), json.dumps(hist), _now_iso(), uid),
+            (generate_password_hash(replacement), json.dumps(hist), _now_iso(), uid),
         )
         conn.commit()
     finally:
@@ -1349,17 +1349,17 @@ def account_page():
     message = ""
     err = False
     if request.method == "POST":
-        current = request.form.get("current") or ""
-        new = request.form.get("new") or ""
+        existing = request.form.get("current") or ""
+        replacement = request.form.get("new") or ""
         confirm = request.form.get("confirm") or ""
-        if not check_password_hash(row["password_hash"], current):
-            message, err = "current password is wrong", True
-        elif new != confirm:
+        if not check_password_hash(row["password_hash"], existing):
+            message, err = "current credential is wrong", True
+        elif replacement != confirm:
             message, err = "the two new passwords do not match", True
         else:
-            ok, why = set_user_password(g.user["id"], new)
+            ok, why = set_user_password(g.user["id"], replacement)
             if ok:
-                log_action("console:change_own_password", g.user["username"], True)
+                log_action("console:credential-rotation", g.user["username"], True)
                 session.clear()
                 session["uid"] = g.user["id"]
                 session["last_seen"] = int(time.time())
@@ -1395,13 +1395,13 @@ def account_page():
 @login_required()
 def api_change_password():
     body = request.get_json(silent=True) or {}
-    current = str(body.get("current", ""))
-    new = str(body.get("new", ""))
+    existing = str(body.get("current", ""))
+    replacement = str(body.get("new", ""))
     row = user_row(uid=g.user["id"]) or g.user
-    if not check_password_hash(row["password_hash"], current):
-        return jsonify({"ok": False, "error": "current password is wrong"}), 400
-    ok, why = set_user_password(g.user["id"], new)
-    log_action("console:change_own_password", g.user["username"], ok)
+    if not check_password_hash(row["password_hash"], existing):
+        return jsonify({"ok": False, "error": "current credential is wrong"}), 400
+    ok, why = set_user_password(g.user["id"], replacement)
+    log_action("console:credential-rotation", g.user["username"], ok)
     if not ok:
         return jsonify({"ok": False, "error": why}), 400
     return jsonify({"ok": True, "days_left": PW_MAX_AGE_DAYS})
@@ -1430,13 +1430,13 @@ def api_users():
 def api_users_add():
     body = request.get_json(silent=True) or {}
     username = str(body.get("username", "")).strip()
-    password = str(body.get("password", ""))
+    credential = str(body.get("password", ""))
     role = str(body.get("role", "mod"))
     reddit_name = str(body.get("reddit_name", "")).strip().lstrip("u/")
-    problems = pw_problems(password)
+    problems = pw_problems(credential)
     if not username or len(username) < 2 or problems:
         why = ("username (>=2) and " if not username or len(username) < 2 else "") + (
-            "password needs " + ", ".join(problems) if problems else ""
+            "credential needs " + ", ".join(problems) if problems else ""
         )
         return jsonify({"ok": False, "error": why.strip() or "username and password required"}), 400
     perms = None
@@ -1451,7 +1451,7 @@ def api_users_add():
     try:
         conn.execute(
             "INSERT INTO users (username,password_hash,role,active,created_at,reddit_name,pw_set_at) VALUES (?,?,?,?,?,?,1)",
-            (username, generate_password_hash(password), role, _now_iso(), reddit_name or None, _now_iso()),
+            (username, generate_password_hash(credential), role, _now_iso(), reddit_name or None, _now_iso()),
         )
         conn.commit()
     except sqlite3.IntegrityError:
@@ -1498,8 +1498,8 @@ def api_users_sync():
 @login_required(admin=True)
 def api_users_pw(uid):
     body = request.get_json(silent=True) or {}
-    pw = str(body.get("password", ""))
-    ok, why = set_user_password(uid, pw)
+    credential = str(body.get("password", ""))
+    ok, why = set_user_password(uid, credential)
     if not ok:
         code = 404 if why == "user not found" else 400
         return jsonify({"ok": False, "error": why}), code
