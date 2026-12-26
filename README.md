@@ -136,6 +136,17 @@ Everything goes to the container log (`docker logs -f reddit-mod`):
 
 Responsive layout for phones (≤760 px): stacked modmail thread/list and profile panel, full-width form fields, wrapping nav/buttons, scrollable tables, and long strings (sync status, message bodies) wrap instead of overflowing.
 
+## Item preview drawer
+
+Clicking any r/glinet post or comment link inside the console (mod queue card, modmail
+message, a user-profile recent item, mod log row) no longer jumps to Reddit in a new
+tab: it opens a **right-side preview drawer** (`#item-pane`) that fetches the item via
+`GET /api/item/<t1_|t3_ id>` (Reddit `/api/info`, normalised projection) and shows the
+title/body/author/score/time along with the moderation tools — Approve · Deny (remove,
+with the removal-reason picker) · Spam — plus an "open on Reddit" escape link. Esc or ✕
+closes it; ctrl/cmd-click still opens the link normally. A successful action refreshes
+the drawer and reloads the mod queue when that tab is open.
+
 ## Console password policy
 
 Every console account follows the same rules (env-tunable: `PW_MIN_LENGTH`, `PW_MAX_AGE_DAYS`,
