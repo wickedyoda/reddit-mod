@@ -289,8 +289,24 @@ AUDIT_LOCK = threading.Lock()
 
 
 def _audit_user() -> str:
+    """Audit-trail identity: the signed-in username only, read back by a narrow
+    query so no credential material ever rides along into the log."""
     try:
-        return (g.get("user") or {}).get("username") or "system"
+        uid = session.get("uid")
+        if not uid:
+            auth = request.authorization
+            uid = None
+            if auth and auth.username:
+                row = user_row(username=auth.username)
+                uid = row["id"] if row else None
+        if not uid:
+            return "system"
+        conn = db()
+        try:
+            row = conn.execute("SELECT username FROM users WHERE id=?", (uid,)).fetchone()
+        finally:
+            conn.close()
+        return (row["username"] if row else "system") or "system"
     except Exception:
         return "system"
 
