@@ -162,9 +162,24 @@ Every console account follows the same rules (env-tunable: `PW_MIN_LENGTH`, `PW_
   current password and restarts the rotation clock. The header shows how old your password is and how many
   days are left; the Users table shows each account's password age.
 
+## Dependency pinning
+
+Every `pip install` — in the image and in CI — runs with `--require-hashes`:
+
+- `requirements.lock` — runtime deps resolved inside `python:3.15-alpine` (used by the Dockerfile).
+- `requirements-ci.lock` — CI toolchain (app deps + `bandit` + `pip-audit`) resolved inside `python:3.12`.
+- `scripts/gen-requirements-lock.sh` regenerates both (docker + PyPI artifact hashes for every
+  platform, so one lock installs on the runner and in the Alpine image alike).
+- `requirements.txt` stays the human-readable direct-pin list; `pip-audit` and the
+  `Lock covers requirements.txt` CI step check it against the locks, so a Dependabot bump
+  that forgets the locks fails loudly instead of shipping unpinned.
+- The Dockerfile base image is pinned by digest; `dependabot/docker` proposes refreshes.
+
+Vulnerability reporting is in [SECURITY.md](SECURITY.md).
+
 ## Security checks (run on every PR, required before merge; build-image waits for all of them)
 
-- `verify` — pip install, py_compile, pip check, tracked-secrets guard
+- `verify` — hash-pinned pip install, lock-freshness check, py_compile, pip check, tracked-secrets guard
 - `gitleaks` — secret scan (full history)
 - `pip-audit` — known CVEs in requirements.txt
 - `bandit` — Python static security analysis (medium+ severity)
