@@ -4,3 +4,11 @@
 # (`pip uninstall -y setuptools`; verified with `pip list`), so this finding is an
 # artifact of the base image's SBOM, not a package present in the final image.
 CVE-2025-47273
+
+# CVE-2026-59890 (setuptools < 83.0.0) and GHSA-xmj3-9gf7-h52w (setuptools < 84.1.0)
+# Same base-image SBOM artifact as CVE-2025-47273 above: python:3.15-alpine attests
+# setuptools 70.3.0 from its base layer, and our Dockerfile uninstalls setuptools from the
+# runtime image (`pip uninstall -y setuptools`). No setuptools remains in the shipped image.
+# Re-check when the base image is refreshed; expires 2027-03-31.
+CVE-2026-59890 exp:2027-03-31
+GHSA-xmj3-9gf7-h52w exp:2027-03-31
