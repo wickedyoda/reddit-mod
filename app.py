@@ -884,7 +884,6 @@ button:hover{background:#5a4bc4}
 .foot{font-size:11px;opacity:.5;margin-top:14px}
 </style></head>
 <body>
-<div id="item-pane" aria-live="polite"></div>
 <header><h1>r/glinet mod console</h1><span class="sub">moderation &amp; wiki sync</span></header>
 <div class="wrap"><form class="card" method="post" action="/login">
 <h2>Sign in</h2><div class="sub">Use your console account (ask an admin if you don't have one).</div>
@@ -1738,6 +1737,7 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
 }
 </style></head>
 <body>
+<div id="item-pane" aria-live="polite"></div>
 <header><h1>r/glinet mod console</h1><span id="who">__SUB__ · signed in as <b>__USER__</b> (__ROLE__) · password __PWAGE__</span>
 <a class="mini" href="/">Home</a>
 <a class="mini" id="admin-options" href="/users" style="display:none">Admin options</a>
