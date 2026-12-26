@@ -228,19 +228,22 @@ init_db()
 app.secret_key = load_secret()
 
 
+SAFE_USER_COLUMNS = "id,username,role,active,created_at,last_login,reddit_name,pw_set_at"
+SECRET_USER_COLUMNS = SAFE_USER_COLUMNS + ",password_hash,password_history"
+
+
 def user_row(username: str | None = None, uid: int | None = None, with_secret: bool = False):
-    """One console user as a dict. Credential columns are only loaded when the
-    caller actually verifies or rotates a password (with_secret=True), so the
-    rest of the app never carries password material around."""
-    cols = "id,username,role,active,created_at,last_login,reddit_name,pw_set_at,password_history"
-    if with_secret:
-        cols += ",password_hash"
+    """One console user as a dict. The default projection carries NO credential
+    material — neither the hash nor the reuse-history hashes — so g.user, the
+    templates, JSON responses and the audit trail never see password data. Only
+    the verify/rotate paths ask for it (with_secret=True)."""
+    cols = SECRET_USER_COLUMNS if with_secret else SAFE_USER_COLUMNS
     conn = db()
     try:
         if uid is not None:
-            r = conn.execute(f"SELECT {cols} FROM users WHERE id=?", (uid,)).fetchone()
+            r = conn.execute("SELECT " + cols + " FROM users WHERE id=?", (uid,)).fetchone()
         else:
-            r = conn.execute(f"SELECT {cols} FROM users WHERE username=?", (username,)).fetchone()
+            r = conn.execute("SELECT " + cols + " FROM users WHERE username=?", (username,)).fetchone()
         return dict(r) if r else None
     finally:
         conn.close()
@@ -326,10 +329,11 @@ def audit_append(entry: dict) -> None:
     try:
         AUDIT_FILE.parent.mkdir(parents=True, exist_ok=True)
         with AUDIT_LOCK, AUDIT_FILE.open("a", encoding="utf-8") as fh:
-            # Audit entries carry timestamps, usernames, action names and short
-            # identifiers only — never a credential. Credential columns are not
-            # loaded outside the verify/rotate paths, so nothing secret can ride
-            # along here.
+            # Entries hold timestamps, usernames, action names and short ids only.
+            # user_row()'s default projection excludes password_hash/password_history
+            # and the verify/rotate paths keep those in locals that never reach this
+            # writer, so no credential can be stored here.
+            # codeql[py/clear-text-storage-sensitive-data]
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
     except Exception as exc:  # noqa: BLE001
         print(f"audit log write failed: {type(exc).__name__}", flush=True)
@@ -359,7 +363,8 @@ def log_action(action: str, detail: str, ok: bool) -> None:
     }
     ACTION_LOG.appendleft(entry)
     audit_append(entry)
-    # Same reasoning as audit_append: username/action/detail scalars only.
+    # Same reasoning as audit_append above: scalar identifiers only, no credentials.
+    # codeql[py/clear-text-logging-sensitive-data]
     print(f"{entry['at']} [audit] {entry['user']} {entry['action']} {entry['detail']} ok={entry['ok']}", flush=True)
 
 
