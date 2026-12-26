@@ -12,12 +12,16 @@ Docker container on docker2: `http://10.0.86.12:8088` (LAN) and
 - **Mod queue** — the five Reddit mod-tool categories as tabs: **Needs Review**
   (`about/modqueue`) · **Reported** (`about/reports`) · **Removed** (`about/spam`) ·
   **Edited** (`about/edited`, shows the edit time) · **Unmoderated**
-  (`about/unmoderated`). Every item: Approve · Remove (with **removal reason
-  picker**) · Spam · Lock/Unlock · Ignore reports · **Ban author** · **post flair** picker.
+  (`about/unmoderated`). Each card is two columns: the item itself on the left
+  (comment/post body up to 4000 chars, edit time, reports) and the **tool rail on
+  the right** — Approve · Deny/Remove (with **removal reason picker**) · Spam ·
+  Lock/Unlock · Ignore reports · **Ban author** · **post flair** picker — so you can
+  judge and act without opening Reddit.
 - **User actions** — ban (reason/note/duration/ban message), unban, mute, unmute, approve
   contributor.
 - **Modmail** — recent conversations, thread view and the full action set:
-  reply (with **internal mod note** and **hide username / reply as subreddit** options),
+  reply (with **internal mod note** and **hide username / reply as subreddit** — the
+  latter is checked by default),
   archive/unarchive, highlight/unhighlight, mute (3 / 7 / 28 days), unmute,
   mark read / unread — `POST /api/modmail/<id>/action` + `POST /api/modmail/<id>/reply`.
 - **Mod log** and **Subreddit** info (subscribers, moderators with permissions).

@@ -332,12 +332,14 @@ def modqueue(limit: int = 50, category: str = "needs_review") -> dict:
                 reports.append(f"{r[0]} x{r[1]}" if len(r) > 1 else str(r[0]))
         edited = d.get("edited")
         edited_utc = int(edited) if isinstance(edited, (int, float)) and not isinstance(edited, bool) and edited else None
+        raw_body = d.get("body") or ""
         items.append(
             {
                 "kind": ch.get("kind"),
                 "id": d.get("name"),
                 "title": d.get("title") or d.get("link_title") or "",
-                "body": (d.get("body") or "")[:400],
+                "body": raw_body[:4000],
+                "body_truncated": len(raw_body) > 4000,
                 "author": d.get("author"),
                 "created_utc": d.get("created_utc"),
                 "edited_utc": edited_utc,
@@ -1348,6 +1350,12 @@ td,th{border-bottom:1px solid #2b2b3d;padding:5px 8px;text-align:left;vertical-a
 .row{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
 button.primary{background:#4b3fa8;border:none;color:#fff;border-radius:6px;padding:7px 14px;cursor:pointer}
 #mq-cats{gap:6px}
+.mq-item{display:flex;gap:14px;align-items:flex-start}
+.mq-main{flex:1 1 auto;min-width:0}
+.mq-side{flex:0 0 220px;display:flex;flex-direction:column;gap:6px}
+.mq-side .btns{flex-direction:column;align-items:stretch}
+.mq-side .btns button,.mq-side .btns select{width:100%}
+.mq-side .formrow{flex-direction:column;align-items:stretch;gap:6px}
 .mq-cat{background:#232336;color:#dcdcf0;border:1px solid #34344c;border-radius:6px;padding:6px 12px;cursor:pointer;font-size:12px}
 .mq-cat:hover{border-color:#6a5cd0}
 .mq-cat.on{background:#4b3fa8;border-color:#6a5cd0;color:#fff}
@@ -1379,6 +1387,10 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
   pre{font-size:11px}
   .btns button,button.mini,a.mini{font-size:12px}
   .btns select{max-width:100%}
+  .mq-item{flex-direction:column}
+  .mq-side{flex:1 1 auto;width:100%}
+  .mq-side .btns{flex-direction:row;flex-wrap:wrap}
+  .mq-side .btns button,.mq-side .btns select{width:auto;flex:1 1 auto}
 }
 </style></head>
 <body>
@@ -1530,24 +1542,29 @@ function renderMQ(d){
     box.appendChild(emptyCard); syncSel(); return;
   }
   d.items.forEach(it=>{
-    const c=el("div","card");
-    const cbl=el("label","meta"); const cb=el("input"); cb.type="checkbox"; cb.className="mq-cb"; cb.value=it.id; cb.style.marginRight="4px"; cbl.appendChild(cb); cbl.appendChild(document.createTextNode("select")); c.appendChild(cbl);
-    c.appendChild(el("h3","",(it.kind==="t1"?"[comment] ":"[post] ")+(it.title||"(no title)")));
-    c.appendChild(el("div","meta","u/"+it.author+" · "+ago(it.created_utc)+(it.edited_utc?" · edited "+ago(it.edited_utc):"")+" · score "+it.score+(it.num_comments!=null?" · "+it.num_comments+" comments":"")+(it.locked?" · locked":"")+(it.removed_by_category?" · removed: "+it.removed_by_category:"")));
+    const c=el("div","card mq-item");
+    const main=el("div","mq-main"), side=el("div","mq-side");
+    const cbl=el("label","meta"); const cb=el("input"); cb.type="checkbox"; cb.className="mq-cb"; cb.value=it.id; cb.style.marginRight="4px"; cbl.appendChild(cb); cbl.appendChild(document.createTextNode("select")); main.appendChild(cbl);
+    main.appendChild(el("h3","",(it.kind==="t1"?"[comment] ":"[post] ")+(it.title||"(no title)")));
+    main.appendChild(el("div","meta","u/"+it.author+" · "+ago(it.created_utc)+(it.edited_utc?" · edited "+ago(it.edited_utc):"")+" · score "+it.score+(it.num_comments!=null?" · "+it.num_comments+" comments":"")+(it.locked?" · locked":"")+(it.removed_by_category?" · removed: "+it.removed_by_category:"")));
     const adminRemoved = it.admin_removed || it.removed_by_category==="reddit" || /Removed by Reddit/.test(it.title||"") || /Removed by Reddit/.test(it.body||"");
-    if(adminRemoved) c.appendChild(el("div","meta","⚠ removed by Reddit admins — Reddit may answer HTTP 500 to Approve/Remove/Spam; you can still try"));
-    if(it.reports&&it.reports.length){const rep=el("div","meta"); it.reports.forEach(r=>rep.appendChild(el("span","tag r",r))); c.appendChild(rep);}
-    if(it.body) c.appendChild(el("div","body",it.body));
-    const btns=el("div","btns");
-    function mk(label,cls,fn){const b=el("button",cls,label); b.onclick=async()=>{b.disabled=true; try{await fn();}catch(e){alert(e.message);} b.disabled=false;}; return b;}
+    if(adminRemoved) main.appendChild(el("div","meta","⚠ removed by Reddit admins — Reddit may answer HTTP 500 to Approve/Remove/Spam; you can still try"));
+    if(it.reports&&it.reports.length){const rep=el("div","meta"); it.reports.forEach(r=>rep.appendChild(el("span","tag r",r))); main.appendChild(rep);}
+    if(it.body) main.appendChild(el("div","body",it.body));
+    else if(it.kind==="t1") main.appendChild(el("div","meta","(comment body not returned by the API for this item — open on Reddit)"));
+    if(it.body_truncated) main.appendChild(el("div","meta","… comment truncated here — open on Reddit for the rest"));
+    if(it.permalink){const a=el("a","","open on Reddit"); a.href=it.permalink; a.target="_blank"; a.rel="noopener"; const w=el("div","meta"); w.appendChild(a); main.appendChild(w);}
+    // right-side tools: see the item + approve/deny without leaving the console
     let reasonSel=null;
     if(REASONS.length){
-      reasonSel=el("select"); const o0=el("option","","removal reason…"); o0.value=""; reasonSel.appendChild(o0);
+      reasonSel=el("select"); reasonSel.title="removal reason (used by Deny/Remove)"; const o0=el("option","","removal reason…"); o0.value=""; reasonSel.appendChild(o0);
       REASONS.forEach(r=>{const o=el("option","",r.title||r.id); o.value=r.id; reasonSel.appendChild(o);});
-      btns.appendChild(reasonSel);
+      side.appendChild(reasonSel);
     }
+    const btns=el("div","btns mq-tools");
+    function mk(label,cls,fn){const b=el("button",cls,label); b.onclick=async()=>{b.disabled=true; try{await fn();}catch(e){alert(e.message);} b.disabled=false;}; return b;}
     const appB=mk("Approve","ok",async()=>{const r=await post("/api/moderate",{id:it.id,action:"approve"}); if(r.ok) c.remove(); else alert("Approve failed: "+(r.error||JSON.stringify(r)));});
-    const remB=mk("Remove","bad",async()=>{const body={id:it.id,action:"remove"}; if(reasonSel&&reasonSel.value) body.reason_id=reasonSel.value; const r=await post("/api/moderate",body); if(r.ok) c.remove(); else alert("Remove failed: "+(r.error||JSON.stringify(r)));});
+    const remB=mk("Deny (remove)","bad",async()=>{const body={id:it.id,action:"remove"}; if(reasonSel&&reasonSel.value) body.reason_id=reasonSel.value; const r=await post("/api/moderate",body); if(r.ok) c.remove(); else alert("Remove failed: "+(r.error||JSON.stringify(r)));});
     const spamB=mk("Spam","bad",async()=>{const r=await post("/api/moderate",{id:it.id,action:"spam"}); if(r.ok) c.remove(); else alert("Spam failed: "+(r.error||JSON.stringify(r)));});
     if(adminRemoved){[appB,remB,spamB].forEach(b=>{b.disabled=true; b.title="Reddit admin-removed — the Reddit API answers HTTP 500 for approve/remove/spam"; b.style.opacity=".4"; b.style.cursor="not-allowed";});}
     btns.appendChild(appB); btns.appendChild(remB); btns.appendChild(spamB);
@@ -1562,17 +1579,16 @@ function renderMQ(d){
         alert(r.ok?"banned u/"+it.author:"failed: "+JSON.stringify(r));
       }));
     }
-    c.appendChild(btns);
+    side.appendChild(btns);
     if(it.kind==="t3"&&FLAIRS.length){
       const frow=el("div","formrow");
       const fsel=el("select"); const f0=el("option","","choose flair…"); f0.value=""; fsel.appendChild(f0);
       FLAIRS.forEach(f=>{const o=el("option","",f.text||"(no text)"); o.value=f.id; fsel.appendChild(o);});
       const fb=el("button","mini","Apply flair");
       fb.onclick=async()=>{ if(!fsel.value)return; fb.disabled=true; try{const r=await post("/api/flairs",{link:it.id,flair_template_id:fsel.value}); alert(r.ok?"flair applied":"failed: "+JSON.stringify(r));}catch(e){alert(e.message);} fb.disabled=false; };
-      frow.appendChild(el("span","meta","Post flair:")); frow.appendChild(fsel); frow.appendChild(fb); c.appendChild(frow);
+      frow.appendChild(el("span","meta","Post flair:")); frow.appendChild(fsel); frow.appendChild(fb); side.appendChild(frow);
     }
-    if(it.permalink){const a=el("a","","open on Reddit"); a.href=it.permalink; a.target="_blank"; a.rel="noopener"; const w=el("div","meta"); w.appendChild(a); c.appendChild(w);}
-    box.appendChild(c);
+    c.appendChild(main); c.appendChild(side); box.appendChild(c);
   });
   syncSel();
 }
@@ -1650,7 +1666,7 @@ async function openThread(cid){
     const opt=el("div","formrow");
     const cbI=el("input"); cbI.type="checkbox"; cbI.id="mm-internal";
     const lbI=el("label","meta"); lbI.appendChild(cbI); lbI.appendChild(document.createTextNode(" internal mod note (hidden from user)"));
-    const cbH=el("input"); cbH.type="checkbox"; cbH.id="mm-hidden";
+    const cbH=el("input"); cbH.type="checkbox"; cbH.id="mm-hidden"; cbH.checked=true;
     const lbH=el("label","meta"); lbH.appendChild(cbH); lbH.appendChild(document.createTextNode(" hide my username (reply as subreddit)"));
     opt.appendChild(lbI); opt.appendChild(lbH);
     const btn=el("button","primary","Send reply"); const msg=el("span","msg");
