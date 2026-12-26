@@ -19,11 +19,14 @@ Docker container on docker2: `http://10.0.86.12:8088` (LAN) and
   judge and act without opening Reddit.
 - **User actions** — ban (reason/note/duration/ban message), unban, mute, unmute, approve
   contributor.
-- **Modmail** — recent conversations, thread view and the full action set:
-  reply (with **internal mod note** and **hide username / reply as subreddit** — the
-  latter is checked by default),
-  archive/unarchive, highlight/unhighlight, mute (3 / 7 / 28 days), unmute,
-  mark read / unread — `POST /api/modmail/<id>/action` + `POST /api/modmail/<id>/reply`.
+- **Modmail** — two-panel layout: **left** = recent conversations (the first opens
+  automatically; clicking any card switches it), **right** = the selected
+  conversation — messages, the full action toolbar (archive/unarchive,
+  highlight/unhighlight, mute 3/7/28 days, unmute, mark read/unread) and the reply
+  box (with **internal mod note** and **hide username / reply as subreddit** — the
+  latter checked by default); clicking a message author shows their user review
+  panel (account age, karma, mod perms, recent posts/comments) at the top of the
+  right panel — `POST /api/modmail/<id>/action` + `POST /api/modmail/<id>/reply`.
 - **Mod log** and **Subreddit** info (subscribers, moderators with permissions).
 - **Rules** — view and edit the subreddit rules from the GUI: add, update (short name, kind
   link/comment/all, violation reason, description) and delete.

@@ -1350,6 +1350,11 @@ td,th{border-bottom:1px solid #2b2b3d;padding:5px 8px;text-align:left;vertical-a
 .row{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
 button.primary{background:#4b3fa8;border:none;color:#fff;border-radius:6px;padding:7px 14px;cursor:pointer}
 #mq-cats{gap:6px}
+#mm-body{display:flex;gap:12px;align-items:flex-start}
+#mm-list{flex:0 0 340px;width:340px;max-width:340px;min-width:0;max-height:calc(100vh - 160px);overflow-y:auto}
+#mm-right{flex:1 1 auto;min-width:0}
+.mm-item{cursor:pointer}
+.mm-item.on{border-color:#6a5cd0;background:#232342}
 .mq-item{display:flex;gap:14px;align-items:flex-start}
 .mq-main{flex:1 1 auto;min-width:0}
 .mq-side{flex:0 0 240px;width:240px;max-width:240px;min-width:0;display:flex;flex-direction:column;gap:6px}
@@ -1383,7 +1388,8 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
   .formrow button{flex:1 1 auto}
   table{display:block;overflow-x:auto;-webkit-overflow-scrolling:touch}
   #mm-body{flex-direction:column}
-  #mm-thread,#mm-list{width:100%;flex:1 1 auto}
+  #mm-list{width:100%;flex:1 1 auto;max-width:none;max-height:none}
+  #mm-right{width:100%}
   #user-panel{width:100% !important;min-width:0 !important}
   pre{font-size:11px}
   .btns button,button.mini,a.mini{font-size:12px}
@@ -1434,10 +1440,12 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
 </section>
 <section id="tab-modmail">
   <div class="row"><div id="mm-status" class="meta">loading…</div><button class="primary" id="mm-reload">Reload</button></div>
-  <div id="mm-body" style="display:flex;gap:12px;align-items:flex-start">
-    <div id="mm-thread" style="flex:1;min-width:0"></div>
-    <div id="mm-list" style="flex:1;min-width:0"></div>
-    <div id="user-panel" class="card" style="display:none;width:340px;min-width:260px"></div>
+  <div id="mm-body">
+    <div id="mm-list"></div>
+    <div id="mm-right">
+      <div id="user-panel" class="card" style="display:none"></div>
+      <div id="mm-thread"></div>
+    </div>
   </div>
 </section>
 <section id="tab-modlog">
@@ -1618,27 +1626,36 @@ function renderMMList(d){
   document.getElementById("mm-status").textContent=d.ok?(d.items.length+" conversation(s)"):("error: "+d.error);
   if(!d.ok)return;
   d.items.forEach(c=>{
-    const card=el("div","card");
+    const card=el("div","card mm-item"+(c.id===mmCur?" on":""));
+    card.dataset.cid=c.id;
     const h=el("h3","",(c.subject||"(no subject)")+(c.isInternal?" [mod]" + (c.highlighted?" ★":""):""));
     card.appendChild(h);
     card.appendChild(el("div","meta","("+c.author+") · "+ago(c.lastUpdated)+" · "+c.numMessages+" msg"+(c.muted?" · muted":"")));
-    const b=el("button","mini","Open"); b.onclick=()=>openThread(c.id); const w=el("div","btns"); w.appendChild(b); card.appendChild(w);
+    const b=el("button","mini","Open"); b.onclick=(ev)=>{ev.stopPropagation(); openThread(c.id);}; const w=el("div","btns"); w.appendChild(b); card.appendChild(w);
+    card.onclick=()=>openThread(c.id);
     box.appendChild(card);
   });
 }
-async function loadMM(){document.getElementById("mm-list").style.display=""; document.getElementById("mm-thread").textContent=""; try{renderMMList(await api("/api/modmail"));}catch(e){document.getElementById("mm-status").textContent="error: "+e.message;}}
+async function loadMM(){
+  try{
+    const d=await api("/api/modmail");
+    renderMMList(d);
+    if(d.ok&&d.items.length){const keep=mmCur&&d.items.some(c=>c.id===mmCur); openThread(keep?mmCur:d.items[0].id);}
+    else {document.getElementById("mm-thread").textContent="";}
+  }catch(e){document.getElementById("mm-status").textContent="error: "+e.message;}
+}
 document.getElementById("mm-reload").onclick=loadMM;
 async function openThread(cid){
+  mmCur=cid;
+  document.getElementById("user-panel").style.display="none";
+  document.querySelectorAll("#mm-list .mm-item").forEach(x=>x.classList.toggle("on",x.dataset.cid===cid));
   const t=document.getElementById("mm-thread"); t.textContent="loading…";
-  document.getElementById("mm-list").style.display="none"; window.scrollTo(0,0);
   try{
     const d=await api("/api/modmail/"+cid);
     t.textContent="";
     if(!d.ok){t.textContent="error: "+d.error;return;}
     const conv=d.conversation||{};
     const card=el("div","card");
-    const backB=el("button","mini","← Back to conversations"); backB.onclick=()=>{document.getElementById("mm-thread").textContent=""; loadMM();};
-    const backRow=el("div","formrow"); backRow.appendChild(backB); card.appendChild(backRow);
     card.appendChild(el("h3","",conv.subject||cid));
     card.appendChild(el("div","meta","state: "+(conv.state||"new")+(conv.isHighlighted?" · highlighted":"")));
     const bar=el("div","btns");
