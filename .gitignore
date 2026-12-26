@@ -1,5 +1,11 @@
 .env
+.env.*
+!.env.example
 secrets/
+*.pem
+*.key
+token.json
+session_secret.bak
 __pycache__/
 *.pyc
 *.db
