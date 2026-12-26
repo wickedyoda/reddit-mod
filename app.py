@@ -1352,7 +1352,8 @@ button.primary{background:#4b3fa8;border:none;color:#fff;border-radius:6px;paddi
 #mq-cats{gap:6px}
 .mq-item{display:flex;gap:14px;align-items:flex-start}
 .mq-main{flex:1 1 auto;min-width:0}
-.mq-side{flex:0 0 220px;display:flex;flex-direction:column;gap:6px}
+.mq-side{flex:0 0 240px;width:240px;max-width:240px;min-width:0;display:flex;flex-direction:column;gap:6px}
+.mq-side select{width:100%;min-width:0;max-width:100%}
 .mq-side .btns{flex-direction:column;align-items:stretch}
 .mq-side .btns button,.mq-side .btns select{width:100%}
 .mq-side .formrow{flex-direction:column;align-items:stretch;gap:6px}
@@ -1388,7 +1389,7 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
   .btns button,button.mini,a.mini{font-size:12px}
   .btns select{max-width:100%}
   .mq-item{flex-direction:column}
-  .mq-side{flex:1 1 auto;width:100%}
+  .mq-side{flex:1 1 auto;width:100%;max-width:none}
   .mq-side .btns{flex-direction:row;flex-wrap:wrap}
   .mq-side .btns button,.mq-side .btns select{width:auto;flex:1 1 auto}
 }
