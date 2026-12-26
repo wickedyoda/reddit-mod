@@ -296,8 +296,27 @@ def as_bool(v) -> bool:
 
 
 # --------------------------------------------------------------------------- moderation
-def modqueue(limit: int = 50) -> dict:
-    st, j = rget(f"/r/{SUBREDDIT}/about/modqueue?limit={limit}&raw_json=1")
+# Mod queue categories shown in the Reddit mod tools, mapped to the listing
+# endpoint that backs each one. "Needs Review" is the classic about/modqueue
+# (reports + spam-filtered + AutoMod-flagged items pending action); "Removed"
+# is the about/spam listing (mod- and admin-removed items); the rest are their
+# own about/* listings. The category query param must come from this whitelist.
+MODQUEUE_CATEGORIES = {
+    "needs_review": ("about/modqueue", "Needs Review"),
+    "reported": ("about/reports", "Reported"),
+    "removed": ("about/spam", "Removed"),
+    "edited": ("about/edited", "Edited"),
+    "unmoderated": ("about/unmoderated", "Unmoderated"),
+}
+
+
+def modqueue(limit: int = 50, category: str = "needs_review") -> dict:
+    category = (category or "needs_review").strip().lower()
+    spec = MODQUEUE_CATEGORIES.get(category)
+    if not spec:
+        return {"ok": False, "status": 400, "error": "unknown mod queue category"}
+    endpoint, label = spec
+    st, j = rget(f"/r/{SUBREDDIT}/{endpoint}?limit={limit}&raw_json=1")
     if st != 200:
         return {"ok": False, "status": st, "error": str(j)[:300]}
     items = []
@@ -311,6 +330,8 @@ def modqueue(limit: int = 50) -> dict:
         for r in (d.get("mod_reports") or []) + (d.get("user_reports") or []):
             if isinstance(r, (list, tuple)) and r:
                 reports.append(f"{r[0]} x{r[1]}" if len(r) > 1 else str(r[0]))
+        edited = d.get("edited")
+        edited_utc = int(edited) if isinstance(edited, (int, float)) and not isinstance(edited, bool) and edited else None
         items.append(
             {
                 "kind": ch.get("kind"),
@@ -319,6 +340,7 @@ def modqueue(limit: int = 50) -> dict:
                 "body": (d.get("body") or "")[:400],
                 "author": d.get("author"),
                 "created_utc": d.get("created_utc"),
+                "edited_utc": edited_utc,
                 "score": d.get("score"),
                 "num_comments": d.get("num_comments"),
                 "permalink": "https://www.reddit.com" + (d.get("permalink") or ""),
@@ -328,7 +350,7 @@ def modqueue(limit: int = 50) -> dict:
                 "admin_removed": is_admin_removed,
             }
         )
-    return {"ok": True, "items": items, "admin_removed": admin_removed}
+    return {"ok": True, "items": items, "admin_removed": admin_removed, "category": category, "label": label}
 
 
 def _ml_clean(v) -> str:
@@ -844,7 +866,7 @@ def api_sync():
 @app.get("/api/modqueue")
 @login_required()
 def api_modqueue():
-    return jsonify(modqueue())
+    return jsonify(modqueue(category=request.args.get("category") or "needs_review"))
 
 
 @app.get("/api/modlog")
@@ -1325,6 +1347,10 @@ td,th{border-bottom:1px solid #2b2b3d;padding:5px 8px;text-align:left;vertical-a
 .r{background:#6b2230}
 .row{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
 button.primary{background:#4b3fa8;border:none;color:#fff;border-radius:6px;padding:7px 14px;cursor:pointer}
+#mq-cats{gap:6px}
+.mq-cat{background:#232336;color:#dcdcf0;border:1px solid #34344c;border-radius:6px;padding:6px 12px;cursor:pointer;font-size:12px}
+.mq-cat:hover{border-color:#6a5cd0}
+.mq-cat.on{background:#4b3fa8;border-color:#6a5cd0;color:#fff}
 input,select,textarea{background:#0e0e15;color:#e6e6ef;border:1px solid #34344c;border-radius:6px;padding:6px 8px;font:inherit}
 textarea{width:100%;box-sizing:border-box;min-height:70px}
 .msg{font-size:12px;margin-top:6px;min-height:14px}
@@ -1371,6 +1397,13 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
 <main>
 <section id="tab-modqueue" class="on">
   <div class="row"><div id="mq-status" class="meta">loading…</div><button class="primary" id="mq-reload">Reload</button></div>
+  <div class="formrow" id="mq-cats">
+    <button class="mq-cat on" data-mqcat="needs_review">Needs Review</button>
+    <button class="mq-cat" data-mqcat="reported">Reported</button>
+    <button class="mq-cat" data-mqcat="removed">Removed</button>
+    <button class="mq-cat" data-mqcat="edited">Edited</button>
+    <button class="mq-cat" data-mqcat="unmoderated">Unmoderated</button>
+  </div>
   <div class="card" id="mq-bulk">
     <div class="formrow">
       <label class="meta"><input type="checkbox" id="mq-all"> select all</label>
@@ -1484,20 +1517,23 @@ async function loadMeta(){
 }
 
 // ---- mod queue
+let MQ_CAT="needs_review";
+const MQ_LABELS={needs_review:"Needs Review",reported:"Reported",removed:"Removed",edited:"Edited",unmoderated:"Unmoderated"};
 function renderMQ(d){
   const box=document.getElementById("mq"); box.textContent="";
-  document.getElementById("mq-status").textContent=d.ok?(d.items.length+" item(s) in mod queue"+(d.admin_removed?" · "+d.admin_removed+" removed by Reddit admins (shown — approve may return HTTP 500)":"")):("error: "+d.error);
+  const catLabel=(d&&d.label)||MQ_LABELS[MQ_CAT]||MQ_CAT;
+  document.getElementById("mq-status").textContent=d.ok?(d.items.length+" item(s) · "+catLabel+(d.admin_removed?" · "+d.admin_removed+" removed by Reddit admins (shown — approve may return HTTP 500)":"")):("error: "+d.error);
   if(!d.ok)return;
   if(!(d.items||[]).length){
     const emptyCard=el("div","card");
-    emptyCard.appendChild(el("div","meta","Nothing in the mod queue."));
+    emptyCard.appendChild(el("div","meta","Nothing in "+catLabel+"."));
     box.appendChild(emptyCard); syncSel(); return;
   }
   d.items.forEach(it=>{
     const c=el("div","card");
     const cbl=el("label","meta"); const cb=el("input"); cb.type="checkbox"; cb.className="mq-cb"; cb.value=it.id; cb.style.marginRight="4px"; cbl.appendChild(cb); cbl.appendChild(document.createTextNode("select")); c.appendChild(cbl);
     c.appendChild(el("h3","",(it.kind==="t1"?"[comment] ":"[post] ")+(it.title||"(no title)")));
-    c.appendChild(el("div","meta","u/"+it.author+" · "+ago(it.created_utc)+" · score "+it.score+(it.num_comments!=null?" · "+it.num_comments+" comments":"")+(it.locked?" · locked":"")+(it.removed_by_category?" · removed: "+it.removed_by_category:"")));
+    c.appendChild(el("div","meta","u/"+it.author+" · "+ago(it.created_utc)+(it.edited_utc?" · edited "+ago(it.edited_utc):"")+" · score "+it.score+(it.num_comments!=null?" · "+it.num_comments+" comments":"")+(it.locked?" · locked":"")+(it.removed_by_category?" · removed: "+it.removed_by_category:"")));
     const adminRemoved = it.admin_removed || it.removed_by_category==="reddit" || /Removed by Reddit/.test(it.title||"") || /Removed by Reddit/.test(it.body||"");
     if(adminRemoved) c.appendChild(el("div","meta","⚠ removed by Reddit admins — Reddit may answer HTTP 500 to Approve/Remove/Spam; you can still try"));
     if(it.reports&&it.reports.length){const rep=el("div","meta"); it.reports.forEach(r=>rep.appendChild(el("span","tag r",r))); c.appendChild(rep);}
@@ -1540,8 +1576,9 @@ function renderMQ(d){
   });
   syncSel();
 }
-async function loadMQ(){document.getElementById("mq-status").textContent="loading…"; try{renderMQ(await api("/api/modqueue"));}catch(e){document.getElementById("mq-status").textContent="error: "+e.message;}}
+async function loadMQ(){document.getElementById("mq-status").textContent="loading…"; try{renderMQ(await api("/api/modqueue?category="+encodeURIComponent(MQ_CAT)));}catch(e){document.getElementById("mq-status").textContent="error: "+e.message;}}
 document.getElementById("mq-reload").onclick=loadMQ;
+document.querySelectorAll("#mq-cats .mq-cat").forEach(b=>b.onclick=()=>{MQ_CAT=b.dataset.mqcat; document.querySelectorAll("#mq-cats .mq-cat").forEach(x=>x.classList.toggle("on",x===b)); loadMQ();});
 function selIds(){return Array.from(document.querySelectorAll("#mq .mq-cb:checked")).map(x=>x.value);}
 function syncSel(){const boxes=document.querySelectorAll("#mq .mq-cb"); const n=selIds().length; const sc=document.getElementById("mq-selcount"); if(sc)sc.textContent=n+" selected"; const all=document.getElementById("mq-all"); if(all){all.checked=boxes.length>0&&n===boxes.length; all.indeterminate=n>0&&n<boxes.length;}}
 document.getElementById("mq").addEventListener("change",e=>{if(e.target.classList.contains("mq-cb"))syncSel();});
