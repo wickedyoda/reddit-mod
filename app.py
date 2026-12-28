@@ -204,7 +204,7 @@ def init_db() -> None:
         if user and pw:
             conn.execute(
                 "INSERT INTO users (username, password_hash, role, active, created_at, pw_set_at) VALUES (?,?,?,?,?,?)",
-                (user, generate_password_hash(pw), "admin", _now_iso(), _now_iso()),
+                (user, generate_password_hash(pw), "admin", 1, _now_iso(), _now_iso()),
             )
             conn.commit()
     conn.close()
@@ -923,11 +923,11 @@ def login_post():
             log_action("console:login", username, False)
         return redirect("/login?err=1")
     session.clear()
-    session["uid"] = u["id"]
+    session["uid"] = secret["id"]
     session["last_seen"] = int(time.time())
     session.permanent = True
     conn = db()
-    conn.execute("UPDATE users SET last_login=? WHERE id=?", (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), u["id"]))
+    conn.execute("UPDATE users SET last_login=? WHERE id=?", (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), secret["id"]))
     conn.commit()
     conn.close()
     log_action("console:login", username, True)
