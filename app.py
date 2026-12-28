@@ -2225,10 +2225,10 @@ async function ipLoad(fullname){
       tools.appendChild(rs);
     }
     function mk(label,cls,fn){const b=document.createElement("button"); b.className=cls; b.textContent=label; b.onclick=async()=>{b.disabled=true; msg.className="msg"; msg.textContent="…"; try{await fn();}catch(e){msg.className="msg err"; msg.textContent=e.message;} b.disabled=false;}; return b;}
-    function refreshed(){if(r.ok){setTimeout(ipLoad,600); if(document.getElementById("tab-modqueue").classList.contains("on"))loadMQ();}}
-    tools.appendChild(mk("Approve","ok",async()=>{const r=await post("/api/moderate",{id:it.id,action:"approve"}); msg.className="msg "+(r.ok?"ok":"err"); msg.textContent=r.ok?"approved":"failed: "+JSON.stringify(r.errors||r); refreshed();}));
-    tools.appendChild(mk("Deny (remove)","bad",async()=>{const b={id:it.id,action:"remove"}; const rs=tools.querySelector("select"); if(rs&&rs.value)b.reason_id=rs.value; const r=await post("/api/moderate",b); msg.className="msg "+(r.ok?"ok":"err"); msg.textContent=r.ok?"removed":"failed: "+JSON.stringify(r.errors||r); if(r.ok){setTimeout(ipLoad,600); if(document.getElementById("tab-modqueue").classList.contains("on"))loadMQ();}}));
-    tools.appendChild(mk("Spam","bad",async()=>{const r=await post("/api/moderate",{id:it.id,action:"spam"}); msg.className="msg "+(r.ok?"ok":"err"); msg.textContent=r.ok?"spammed":"failed: "+JSON.stringify(r.errors||r); if(r.ok){setTimeout(ipLoad,600); if(document.getElementById("tab-modqueue").classList.contains("on"))loadMQ();}}));
+    function refreshed(ok){if(ok){setTimeout(()=>ipLoad(IP_CUR),600); if(document.getElementById("tab-modqueue").classList.contains("on"))loadMQ();}}
+    tools.appendChild(mk("Approve","ok",async()=>{const r=await post("/api/moderate",{id:it.id,action:"approve"}); msg.className="msg "+(r.ok?"ok":"err"); msg.textContent=r.ok?"approved":"failed: "+JSON.stringify(r.errors||r); refreshed(r.ok);}));
+    tools.appendChild(mk("Deny (remove)","bad",async()=>{const b={id:it.id,action:"remove"}; const rs=tools.querySelector("select"); if(rs&&rs.value)b.reason_id=rs.value; const r=await post("/api/moderate",b); msg.className="msg "+(r.ok?"ok":"err"); msg.textContent=r.ok?"removed":"failed: "+JSON.stringify(r.errors||r); refreshed(r.ok);}));
+    tools.appendChild(mk("Spam","bad",async()=>{const r=await post("/api/moderate",{id:it.id,action:"spam"}); msg.className="msg "+(r.ok?"ok":"err"); msg.textContent=r.ok?"spammed":"failed: "+JSON.stringify(r.errors||r); refreshed(r.ok);}));
     if(document.getElementById("tab-modqueue").classList.contains("on")){/* keep drawer over the queue */}
   }catch(e){pane.innerHTML='<div class="card"><div class="meta error">error: '+ipEsc(e.message)+'</div></div>'+ipBar();}
 }

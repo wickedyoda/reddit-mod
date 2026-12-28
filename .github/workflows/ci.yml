@@ -214,6 +214,17 @@ jobs:
           un=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18099/api/status)
           echo "unauthenticated /api/status -> $un"
           test "$un" = "401"
+          # the page must load with a syntactically valid script (a broken <script> leaves every tab on "loading…")
+          curl -fsS -b /tmp/smoke/ck http://127.0.0.1:18099/ > /tmp/smoke/index.html
+          python3 - <<'PY'
+          import re, sys
+          html = open('/tmp/smoke/index.html').read()
+          js = re.search(r'<script>(.*)</script>', html, re.S).group(1)
+          open('/tmp/smoke/console.js', 'w').write(js)
+          print('extracted script:', len(js), 'bytes')
+          PY
+          node --check /tmp/smoke/console.js
+          echo "page script syntax OK"
           docker logs --tail 40 smoke
           docker rm -f smoke > /dev/null
           docker volume rm smoke-state > /dev/null
