@@ -940,6 +940,19 @@ def logout():
     return redirect("/login")
 
 
+@app.errorhandler(Exception)
+def api_error_handler(exc):
+    """Reddit/network failures must reach the GUI as JSON, never as an HTML 500."""
+    from werkzeug.exceptions import HTTPException
+
+    if isinstance(exc, HTTPException):
+        return exc  # normal 404/405/etc.
+    print(f"[error] {request.method} {request.path} -> {type(exc).__name__}: {exc}", flush=True)
+    if request.path.startswith("/api/"):
+        return jsonify({"ok": False, "error": f"{type(exc).__name__}: {exc}"}), 502
+    return ("Internal server error — see the container log", 500)
+
+
 @app.get("/healthz")
 def healthz():
     return Response("ok\n", mimetype="text/plain")

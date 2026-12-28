@@ -210,7 +210,12 @@ jobs:
           case "$loc" in *login?err=1*) echo "FAIL: credentials rejected"; exit 1;; esac
           curl -fsS -b /tmp/smoke/ck -o /dev/null http://127.0.0.1:18099/
           curl -fsS -b /tmp/smoke/ck -o /dev/null http://127.0.0.1:18099/api/status
-          curl -fsS -b /tmp/smoke/ck -o /dev/null http://127.0.0.1:18099/api/modqueue
+          curl -fsS -b /tmp/smoke/ck -o /dev/null http://127.0.0.1:18099/api/users
+          # Reddit-dependent endpoints must answer with JSON (they cannot reach Reddit with dummy secrets)
+          mq=$(curl -s -o /tmp/smoke/mq.json -w '%{http_code}' -b /tmp/smoke/ck http://127.0.0.1:18099/api/modqueue)
+          echo "GET /api/modqueue (dummy creds) -> $mq"
+          test "$mq" != "500"
+          python3 -c "import json;d=json.load(open('/tmp/smoke/mq.json'));assert 'ok' in d, d;print('modqueue json ok-field:',d['ok'],'error:',str(d.get('error'))[:60])"
           un=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18099/api/status)
           echo "unauthenticated /api/status -> $un"
           test "$un" = "401"
