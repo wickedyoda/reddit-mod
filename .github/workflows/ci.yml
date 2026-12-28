@@ -38,6 +38,10 @@ jobs:
           echo "locks cover every pin in requirements.txt"
       - name: Byte-compile
         run: python -m py_compile app.py wiki_sync.py reddit_api.py
+      - name: Pyflakes (undefined names, unused imports)
+        run: |
+          python -m pip install --quiet pyflakes
+          python -m pyflakes app.py wiki_sync.py reddit_api.py
       - name: Pip check
         run: pip check
       - name: Guard against tracked secrets
@@ -151,9 +155,88 @@ jobs:
           ignore-unfixed: true
           exit-code: "1"
 
+  smoke:
+    name: smoke
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: reddit-mod:smoke
+          cache-from: type=gha
+      - name: Boot with a fresh database and log in
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/smoke && mkdir -p /tmp/smoke/secrets && chmod 700 /tmp/smoke/secrets
+          printf 'admin:SmokeTest123!\n' > /tmp/smoke/secrets/webgui_auth
+          printf 'dummy-refresh-token\n' > /tmp/smoke/secrets/reddit_refresh_token
+          printf 'Basic ZHVtbXk=\n' > /tmp/smoke/secrets/reddit_client_auth
+          # the container runs as uid 10001, so the secret files must be readable by it
+          sudo chown 10001:10001 /tmp/smoke/secrets/*
+          sudo chmod 600 /tmp/smoke/secrets/*
+          docker volume create smoke-state > /dev/null
+          docker run -d --name smoke --read-only --tmpfs /tmp --cap-drop ALL \
+            --security-opt no-new-privileges \
+            -v smoke-state:/data \
+            -v /tmp/smoke/secrets/webgui_auth:/run/secrets/webgui_auth:ro \
+            -v /tmp/smoke/secrets/reddit_refresh_token:/run/secrets/reddit_refresh_token:ro \
+            -v /tmp/smoke/secrets/reddit_client_auth:/run/secrets/reddit_client_auth:ro \
+            -e SUBREDDIT=glinet -e SYNC_INTERVAL=999999 -e IDLE_TIMEOUT=3600 \
+            -p 127.0.0.1:18099:8080 reddit-mod:smoke > /dev/null
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18099/healthz > /dev/null; then break; fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:18099/healthz > /dev/null
+          code=$(curl -s -o /dev/null -w '%{http_code}' -c /tmp/smoke/ck \
+            --data-urlencode 'username=admin' --data-urlencode 'password=SmokeTest123!' \
+            http://127.0.0.1:18099/login)
+          echo "POST /login -> $code"
+          test "$code" = "302"
+          loc=$(curl -s -o /dev/null -w '%{redirect_url}' -c /tmp/smoke/ck \
+            --data-urlencode 'username=admin' --data-urlencode 'password=SmokeTest123!' \
+            http://127.0.0.1:18099/login)
+          echo "redirect -> $loc"
+          case "$loc" in *login?err=1*) echo "FAIL: credentials rejected"; exit 1;; esac
+          curl -fsS -b /tmp/smoke/ck -o /dev/null http://127.0.0.1:18099/
+          curl -fsS -b /tmp/smoke/ck -o /dev/null http://127.0.0.1:18099/api/status
+          curl -fsS -b /tmp/smoke/ck -o /dev/null http://127.0.0.1:18099/api/users
+          # Reddit-dependent endpoints must answer with JSON (they cannot reach Reddit with dummy secrets)
+          mq=$(curl -s -o /tmp/smoke/mq.json -w '%{http_code}' -b /tmp/smoke/ck http://127.0.0.1:18099/api/modqueue)
+          echo "GET /api/modqueue (dummy creds) -> $mq"
+          test "$mq" != "500"
+          python3 -c "import json;d=json.load(open('/tmp/smoke/mq.json'));assert 'ok' in d, d;print('modqueue json ok-field:',d['ok'],'error:',str(d.get('error'))[:60])"
+          un=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18099/api/status)
+          echo "unauthenticated /api/status -> $un"
+          test "$un" = "401"
+          # the page must load with a syntactically valid script (a broken <script> leaves every tab on "loading…")
+          curl -fsS -b /tmp/smoke/ck http://127.0.0.1:18099/ > /tmp/smoke/index.html
+          python3 - <<'PY'
+          import re, sys
+          html = open('/tmp/smoke/index.html').read()
+          js = re.search(r'<script>(.*)</script>', html, re.S).group(1)
+          open('/tmp/smoke/console.js', 'w').write(js)
+          print('extracted script:', len(js), 'bytes')
+          PY
+          node --check /tmp/smoke/console.js
+          echo "page script syntax OK"
+          docker logs --tail 40 smoke
+          docker rm -f smoke > /dev/null
+          docker volume rm smoke-state > /dev/null
+
   build-image:
     name: build-image
-    needs: [verify, gitleaks, pip-audit, bandit, hadolint, trivy-fs]
+    needs: [verify, gitleaks, pip-audit, bandit, hadolint, trivy-fs, smoke]
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:

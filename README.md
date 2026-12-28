@@ -177,6 +177,24 @@ Every `pip install` — in the image and in CI — runs with `--require-hashes`:
 
 Vulnerability reporting is in [SECURITY.md](SECURITY.md).
 
+## Running the container
+
+The image runs as **uid 10001**. Docker bind-mounts `secrets/*` with host ownership, so
+the secret files must be readable by that uid:
+
+```bash
+mkdir -p secrets && chmod 700 secrets
+printf 'admin:<password>\n' > secrets/webgui_auth
+# ... reddit_refresh_token, reddit_client_auth
+sudo chown 10001:10001 secrets/* && chmod 600 secrets/*
+mkdir -p /data-root  # state volume
+docker compose up -d --build
+```
+
+If they are not, the admin account is never bootstrapped and login fails. The state volume
+(`/data`) must also be owned by 10001:
+`docker run --rm -v <project>_reddit-mod-state:/data alpine chown -R 10001:10001 /data`
+
 ## Security checks (run on every PR, required before merge; build-image waits for all of them)
 
 - `verify` — hash-pinned pip install, lock-freshness check, py_compile, pip check, tracked-secrets guard
@@ -186,6 +204,7 @@ Vulnerability reporting is in [SECURITY.md](SECURITY.md).
 - `hadolint` — Dockerfile lint
 - `trivy-fs` — filesystem scan: dependency CVEs, secrets, Dockerfile misconfig (SARIF uploaded)
 - `CodeQL` — GitHub code scanning (security-extended)
+- `smoke` — builds the image, boots it with a **fresh database** and dummy secrets, then asserts: `/healthz`, successful `POST /login` (302 → `/`), authenticated `/`, `/api/status`, `/api/modqueue`, and 401 when unauthenticated
 - `build-image` (main only) — waits for every check-run on the commit, builds the image, Trivy image scan (HIGH/CRITICAL fail, SARIF uploaded), pushes GHCR
 
 Dependabot (weekly): pip, docker, docker-compose and github-actions ecosystems, grouped PRs.

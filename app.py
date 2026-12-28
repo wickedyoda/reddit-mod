@@ -204,7 +204,7 @@ def init_db() -> None:
         if user and pw:
             conn.execute(
                 "INSERT INTO users (username, password_hash, role, active, created_at, pw_set_at) VALUES (?,?,?,?,?,?)",
-                (user, generate_password_hash(pw), "admin", _now_iso(), _now_iso()),
+                (user, generate_password_hash(pw), "admin", 1, _now_iso(), _now_iso()),
             )
             conn.commit()
     conn.close()
@@ -923,11 +923,11 @@ def login_post():
             log_action("console:login", username, False)
         return redirect("/login?err=1")
     session.clear()
-    session["uid"] = u["id"]
+    session["uid"] = secret["id"]
     session["last_seen"] = int(time.time())
     session.permanent = True
     conn = db()
-    conn.execute("UPDATE users SET last_login=? WHERE id=?", (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), u["id"]))
+    conn.execute("UPDATE users SET last_login=? WHERE id=?", (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), secret["id"]))
     conn.commit()
     conn.close()
     log_action("console:login", username, True)
@@ -938,6 +938,19 @@ def login_post():
 def logout():
     session.clear()
     return redirect("/login")
+
+
+@app.errorhandler(Exception)
+def api_error_handler(exc):
+    """Reddit/network failures must reach the GUI as JSON, never as an HTML 500."""
+    from werkzeug.exceptions import HTTPException
+
+    if isinstance(exc, HTTPException):
+        return exc  # normal 404/405/etc.
+    print(f"[error] {request.method} {request.path} -> {type(exc).__name__}: {exc}", flush=True)
+    if request.path.startswith("/api/"):
+        return jsonify({"ok": False, "error": f"{type(exc).__name__}: {exc}"}), 502
+    return ("Internal server error — see the container log", 500)
 
 
 @app.get("/healthz")
@@ -2225,10 +2238,10 @@ async function ipLoad(fullname){
       tools.appendChild(rs);
     }
     function mk(label,cls,fn){const b=document.createElement("button"); b.className=cls; b.textContent=label; b.onclick=async()=>{b.disabled=true; msg.className="msg"; msg.textContent="…"; try{await fn();}catch(e){msg.className="msg err"; msg.textContent=e.message;} b.disabled=false;}; return b;}
-    function refreshed(){if(r.ok){setTimeout(ipLoad,600); if(document.getElementById("tab-modqueue").classList.contains("on"))loadMQ();}}
-    tools.appendChild(mk("Approve","ok",async()=>{const r=await post("/api/moderate",{id:it.id,action:"approve"}); msg.className="msg "+(r.ok?"ok":"err"); msg.textContent=r.ok?"approved":"failed: "+JSON.stringify(r.errors||r); refreshed();}));
-    tools.appendChild(mk("Deny (remove)","bad",async()=>{const b={id:it.id,action:"remove"}; const rs=tools.querySelector("select"); if(rs&&rs.value)b.reason_id=rs.value; const r=await post("/api/moderate",b); msg.className="msg "+(r.ok?"ok":"err"); msg.textContent=r.ok?"removed":"failed: "+JSON.stringify(r.errors||r); if(r.ok){setTimeout(ipLoad,600); if(document.getElementById("tab-modqueue").classList.contains("on"))loadMQ();}}));
-    tools.appendChild(mk("Spam","bad",async()=>{const r=await post("/api/moderate",{id:it.id,action:"spam"}); msg.className="msg "+(r.ok?"ok":"err"); msg.textContent=r.ok?"spammed":"failed: "+JSON.stringify(r.errors||r); if(r.ok){setTimeout(ipLoad,600); if(document.getElementById("tab-modqueue").classList.contains("on"))loadMQ();}}));
+    function refreshed(ok){if(ok){setTimeout(()=>ipLoad(IP_CUR),600); if(document.getElementById("tab-modqueue").classList.contains("on"))loadMQ();}}
+    tools.appendChild(mk("Approve","ok",async()=>{const r=await post("/api/moderate",{id:it.id,action:"approve"}); msg.className="msg "+(r.ok?"ok":"err"); msg.textContent=r.ok?"approved":"failed: "+JSON.stringify(r.errors||r); refreshed(r.ok);}));
+    tools.appendChild(mk("Deny (remove)","bad",async()=>{const b={id:it.id,action:"remove"}; const rs=tools.querySelector("select"); if(rs&&rs.value)b.reason_id=rs.value; const r=await post("/api/moderate",b); msg.className="msg "+(r.ok?"ok":"err"); msg.textContent=r.ok?"removed":"failed: "+JSON.stringify(r.errors||r); refreshed(r.ok);}));
+    tools.appendChild(mk("Spam","bad",async()=>{const r=await post("/api/moderate",{id:it.id,action:"spam"}); msg.className="msg "+(r.ok?"ok":"err"); msg.textContent=r.ok?"spammed":"failed: "+JSON.stringify(r.errors||r); refreshed(r.ok);}));
     if(document.getElementById("tab-modqueue").classList.contains("on")){/* keep drawer over the queue */}
   }catch(e){pane.innerHTML='<div class="card"><div class="meta error">error: '+ipEsc(e.message)+'</div></div>'+ipBar();}
 }
