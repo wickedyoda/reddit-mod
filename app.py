@@ -12,12 +12,15 @@ import re
 import secrets as pysecrets
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
+import zipfile
 import urllib.parse
 from collections import deque
 from datetime import datetime, timezone
 from functools import wraps
+from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 
 from flask import (
@@ -66,6 +69,8 @@ LOG_LEVEL = getattr(logging, LOG_LEVEL_NAME, None)
 if not isinstance(LOG_LEVEL, int):
     LOG_LEVEL_NAME, LOG_LEVEL = "INFO", logging.INFO
 LOG_FILE = LOG_DIR / "reddit-mod.log"
+# Daily rotation: one file per day, the last LOG_RETENTION_DAYS kept, older ones deleted.
+LOG_RETENTION_DAYS = max(1, int(os.environ.get("LOG_RETENTION_DAYS", "90") or 90))
 
 
 def setup_logging() -> bool:
@@ -80,13 +85,53 @@ def setup_logging() -> bool:
     root.addHandler(sh)
     try:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
-        fh = logging.FileHandler(LOG_FILE, encoding="utf-8")
+        fh = TimedRotatingFileHandler(
+            LOG_FILE,
+            when="midnight",
+            interval=1,
+            backupCount=LOG_RETENTION_DAYS,
+            encoding="utf-8",
+            utc=True,
+        )
+        fh.suffix = "%Y-%m-%d"
         fh.setFormatter(fmt)
         root.addHandler(fh)
         return True
     except OSError as exc:
         root.warning(f"[log] cannot open {LOG_FILE}: {type(exc).__name__}: {exc} — file logging disabled")
         return False
+
+
+def log_files() -> list:
+    """Every log file on disk we manage: the app log + its daily rotations + the audit log."""
+    names = []
+    try:
+        names.extend(sorted(LOG_DIR.glob(LOG_FILE.name + "*"), key=lambda p: p.name))
+    except OSError:
+        pass
+    try:
+        if AUDIT_FILE.exists():
+            names.append(AUDIT_FILE)
+    except OSError:
+        pass
+    return [p for p in names if p.is_file()]
+
+
+def purge_old_logs() -> int:
+    """Delete rotated app logs older than LOG_RETENTION_DAYS. Returns how many went."""
+    cutoff = time.time() - LOG_RETENTION_DAYS * 86400
+    removed = 0
+    try:
+        for path in LOG_DIR.glob(LOG_FILE.name + ".*"):
+            try:
+                if path.is_file() and path.stat().st_mtime < cutoff:
+                    path.unlink()
+                    removed += 1
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return removed
 
 
 def log(msg: str, level: str = "info") -> None:
@@ -558,6 +603,7 @@ class SyncLoop(threading.Thread):
             return
         SYNC_RUNNING = True
         try:
+            purge_old_logs()
             s = wiki_sync.sync_once(SYNC_LOG)
             LAST_SYNC = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "ok": s.get("failed", 1) == 0, "summary": s}
             log_action("wiki:sync", json.dumps(s), s.get("failed", 1) == 0)
@@ -1161,6 +1207,7 @@ def _render_page(tab: str = "modqueue"):
     row = user_row(uid=g.user["id"], with_secret=True) or g.user
     age = pw_age_days(row)
     html = HTML.replace("__SUB__", current_sub() or SUBREDDIT).replace("__USER__", g.user["username"]).replace("__ROLE__", g.user["role"])
+    html = html.replace("__LOGRETENTION__", str(LOG_RETENTION_DAYS))
     html = html.replace("__ADMIN__", "1" if g.user["role"] == "admin" else "0").replace("__TAB__", tab)
     html = html.replace("__PWMIN__", str(PW_MIN_LENGTH))
     html = html.replace(
@@ -1212,6 +1259,64 @@ def api_logs():
     except ValueError:
         limit = 200
     return jsonify({"ok": True, "items": list(ACTION_LOG)[:limit]})
+
+
+@app.get("/api/logs/export.zip")
+@login_required(admin=True)
+def api_logs_export_zip():
+    """Zip every log file (app log + daily rotations + audit log) for download."""
+    try:
+        days = int(request.args.get("days", "0") or 0)
+    except ValueError:
+        days = 0
+    files = log_files()
+    if days > 0:
+        cutoff = time.time() - days * 86400
+        files = [p for p in files if p.stat().st_mtime >= cutoff]
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+    name = f"reddit-mod-logs-{stamp}.zip"
+    tmp = tempfile.NamedTemporaryFile(prefix="logs-export-", suffix=".zip", dir=str(AUDIT_FILE.parent), delete=False)
+    try:
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            for path in files:
+                arc = "audit.log" if path == AUDIT_FILE else path.name
+                zf.write(path, arc)
+        tmp.close()
+    except OSError:
+        try:
+            tmp.close()
+            os.unlink(tmp.name)
+        except OSError:
+            pass
+        return jsonify({"ok": False, "error": "could not build the log archive"}), 500
+    log_action("console:export_logs", f"{len(files)} file(s)", True)
+    size = os.path.getsize(tmp.name)
+    zip_path = tmp.name
+
+    def stream():
+        # stream from disk and always delete the temp archive when the response ends
+        try:
+            with open(zip_path, "rb") as fh:
+                while True:
+                    chunk = fh.read(256 * 1024)
+                    if not chunk:
+                        break
+                    yield chunk
+        finally:
+            try:
+                os.unlink(zip_path)
+            except OSError:
+                pass
+
+    return Response(
+        stream(),
+        mimetype="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{name}"',
+            "Content-Length": str(size),
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @app.get("/api/logs/export")
@@ -2189,6 +2294,10 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
     <div class="meta" id="us-policy"></div>
     <div id="us-list"></div>
     <div class="meta">If a <b>reddit name</b> is given, the role is copied from r/glinet's moderator list (permission <code>all</code> or <code>config</code> → admin, otherwise mod) and the user must be a moderator of r/glinet. "Sync mod perms" re-reads the mod list: role updates follow their current permissions, and a console user who is no longer a mod gets disabled.</div>
+    <div class="row" style="margin-top:14px;padding-top:12px;border-top:1px solid #2b2b3d">
+      <button class="mini" id="logs-export" title="download every log file as one .zip">Export logs (.zip)</button>
+      <span class="meta" id="logs-export-msg">app log + daily rotations (last __LOGRETENTION__ days) + audit log</span>
+    </div>
   </div>
   <div class="card" id="users-denied" style="display:none"><div class="meta">Admin only — ask an admin for an account or a role change.</div></div>
 
@@ -2603,6 +2712,11 @@ document.getElementById("nu-add").onclick=async()=>{
     if(r.ok){msg.className="msg ok"; msg.textContent="added"+(r.role?" as "+r.role:"")+(r.perms&&r.perms.length?" (perms: "+r.perms.join(",")+")":"")+(document.getElementById("nu-must").checked?" — must change password at next login":""); document.getElementById("nu-name").value=""; document.getElementById("nu-pw").value=""; document.getElementById("nu-reddit").value=""; document.getElementById("nu-must").checked=false; loadUsers();}
     else {msg.className="msg err"; msg.textContent=r.error||"failed";}}catch(e){msg.className="msg err"; msg.textContent=e.message;}
 };
+document.getElementById("logs-export").onclick=()=>{
+  const msg=document.getElementById("logs-export-msg"); msg.textContent="building the archive…";
+  const a=document.createElement("a"); a.href="/api/logs/export.zip"; a.download=""; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(()=>{msg.textContent="download started — app log + rotations + audit log";}, 1500);
+};
 document.getElementById("us-sync").onclick=async()=>{
   try{const r=await post("/api/users/sync",{});
     if(!r.ok){alert(r.error||"failed");return;}
@@ -2746,6 +2860,9 @@ def main():
     log(f"reddit-mod console starting: r/{SUBREDDIT} db={DB_PATH} audit={AUDIT_FILE} idle={IDLE_TIMEOUT}s trust_proxy={TRUST_PROXY} log_level={LOG_LEVEL_NAME} log_file={LOG_FILE}")
     if not file_ok:
         log(f"[log] file logging unavailable for {LOG_FILE}", "warning")
+    gone = purge_old_logs()
+    if gone:
+        log(f"[log] purged {gone} rotated log file(s) older than {LOG_RETENTION_DAYS} days")
     load_audit_log()
     loop.start()
     try:

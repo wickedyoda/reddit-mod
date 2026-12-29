@@ -130,6 +130,7 @@ server {
 | `IDLE_TIMEOUT` | `432000` | idle logout: sessions expire after this many seconds without a request (5 days) |
 | `LOG_LEVEL` | `info` | log verbosity for stdout + `/logs/reddit-mod.log`: `debug`, `info`, `warning`, `error` |
 | `LOG_DIR` | `/logs` | directory for the log file (`reddit-mod.log`) — mount it as a volume |
+| `LOG_RETENTION_DAYS` | `90` | daily log rotations kept; older files are deleted |
 
 Set `TRUST_PROXY=1` and `COOKIE_SECURE=1` in `.env`, then `docker compose up -d --force-recreate`.
 
@@ -175,6 +176,15 @@ Everything goes to **two places at once**: `docker logs -f reddit-mod` (stdout) 
 `LOG_LEVEL` (env) sets verbosity for both sinks: `debug` | `info` | `warning` | `error`
 (default `info`). `LOG_DIR` (default `/logs`) is where the file goes; the directory is
 created if missing, and if it is not writable the app warns once and keeps logging to stdout.
+
+**Rotation / retention:** the app log is rotated at midnight UTC (`TimedRotatingFileHandler`,
+suffix `reddit-mod.log.YYYY-MM-DD`). Only the last **`LOG_RETENTION_DAYS` (default 90)** files are
+kept; rotated files older than that are also swept on startup and on every sync cycle.
+
+**Export (admin):** the **Export logs (.zip)** button at the bottom of *Admin options* downloads
+`GET /api/logs/export.zip` — one archive holding the current log, its daily rotations (≤90 days)
+and the audit log (`?days=N` limits it to the last N days). The archive is built in `/data`,
+streamed, and the temp file is deleted when the response ends.
 
 `/api/modmail/<id>/action` accepts `archive|unarchive|highlight|unhighlight|mute|unmute|read|unread`
 (`days: 3|7|28` for mute).
