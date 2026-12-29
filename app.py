@@ -1960,14 +1960,15 @@ def api_users_add():
             "credential needs " + ", ".join(problems) if problems else ""
         )
         return jsonify({"ok": False, "error": why.strip() or "username and password required"}), 400
+    if role not in ("admin", "mod"):
+        return jsonify({"ok": False, "error": "role must be admin or mod"}), 400
     perms = None
     if reddit_name:
+        # the reddit name only verifies the person moderates this subreddit — the role
+        # selected in the form is the role the console account gets
         perms = sub_mod_perms(reddit_name)
         if perms is None:
             return jsonify({"ok": False, "error": f"u/{reddit_name} is not a moderator of r/{current_sub()}"}), 400
-        role = role_from_perms(perms)
-    elif role not in ("admin", "mod"):
-        return jsonify({"ok": False, "error": "role must be admin or mod"}), 400
     conn = db()
     try:
         cur = conn.execute(
@@ -2285,7 +2286,7 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
       <input id="nu-name" placeholder="username" autocomplete="off">
       <input id="nu-pw" placeholder="password: __PWMIN__+ chars, 1 capital, 1 letter, 1 symbol" type="password" autocomplete="new-password">
       <input id="nu-reddit" placeholder="reddit name (copies mod perms)" autocomplete="off">
-      <select id="nu-role" title="used only when no reddit name is given"><option value="mod">mod</option><option value="admin">admin</option></select>
+      <select id="nu-role" title="role this console account gets"><option value="mod">mod</option><option value="admin">admin</option></select>
       <label class="chk" title="the user must set a new password before they can use the console"><input type="checkbox" id="nu-must"> require password change at next login</label>
       <button class="primary" id="nu-add">Add user</button>
       <button class="mini" id="us-sync">Sync mod perms</button>
@@ -2294,7 +2295,7 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
     <div class="meta" id="us-policy"></div>
     <div id="us-list"></div>
     <div class="meta">Change a user's <b>role</b> or <b>subreddits</b>, then press <b>Save</b> on that row — nothing is applied until you do. Disable/Enable, Reset pw, Require/Clear pw change and Delete take effect immediately.</div>
-    <div class="meta">If a <b>reddit name</b> is given, the role is copied from r/glinet's moderator list (permission <code>all</code> or <code>config</code> → admin, otherwise mod) and the user must be a moderator of r/glinet. "Sync mod perms" re-reads the mod list: role updates follow their current permissions, and a console user who is no longer a mod gets disabled.</div>
+    <div class="meta">The <b>role</b> you pick is what the account gets. A <b>reddit name</b> only verifies that the person is a moderator of the selected subreddit (they must be, otherwise the user is refused); it does not change the role. "Sync mod perms" re-reads that subreddit's moderator list: roles then follow their current permissions (<code>all</code> or <code>config</code> → admin, otherwise mod) and a console user who is no longer a mod gets disabled.</div>
     <div class="row" style="margin-top:14px;padding-top:12px;border-top:1px solid #2b2b3d">
       <button class="mini" id="logs-export" title="download every log file as one .zip">Export logs (.zip)</button>
       <span class="meta" id="logs-export-msg">app log + daily rotations (last __LOGRETENTION__ days) + audit log</span>
