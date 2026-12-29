@@ -10,7 +10,7 @@ RUN apk upgrade --no-cache \
  && pip uninstall -y setuptools \
  && addgroup -S app \
  && adduser -S -D -H -u 10001 -G app app \
- && mkdir -p /data && chown 10001:10001 /data
+ && mkdir -p /data /logs && chown 10001:10001 /data /logs
 COPY reddit_api.py wiki_sync.py app.py ./
 COPY static ./static
 USER 10001:10001

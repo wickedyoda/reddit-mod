@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import time
 import urllib.parse
@@ -25,7 +26,7 @@ EDIT_REASON = f"Sync from github.com/{REPO}"
 
 def log(logbuf, msg: str) -> None:
     line = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) + " " + msg
-    print(line, flush=True)
+    logging.getLogger("reddit-mod.wiki").info(line)
     if logbuf is not None:
         logbuf.append(line)
 
@@ -97,7 +98,7 @@ def sync_once(logbuf=None) -> dict:
                 log(logbuf, f"[fail] {page}: HTTP {st2} {str(res)[:200]}")
         except Exception as exc:  # noqa: BLE001
             failed += 1
-            print(f"github sync error for {page}: {type(exc).__name__}: {exc}", flush=True)
+            logging.getLogger("reddit-mod.wiki").error(f"github sync error for {page}: {type(exc).__name__}: {exc}")
             log(logbuf, f"[error] {page}: {type(exc).__name__}")
     summary = {"pages": len(files), "updated": changed, "created": created, "unchanged": unchanged, "failed": failed}
     log(logbuf, f"sync done: {changed} updated, {created} created, {unchanged} unchanged, {failed} failed")

@@ -128,17 +128,29 @@ server {
 | `COOKIE_SAMESITE` | `Lax` | session cookie SameSite (Lax / Strict / None) |
 | `SESSION_HOURS` | `720` | console login session lifetime (absolute cap, 30 days) |
 | `IDLE_TIMEOUT` | `432000` | idle logout: sessions expire after this many seconds without a request (5 days) |
+| `LOG_LEVEL` | `info` | log verbosity for stdout + `/logs/reddit-mod.log`: `debug`, `info`, `warning`, `error` |
+| `LOG_DIR` | `/logs` | directory for the log file (`reddit-mod.log`) — mount it as a volume |
 
 Set `TRUST_PROXY=1` and `COOKIE_SECURE=1` in `.env`, then `docker compose up -d --force-recreate`.
 
 ## Logs
 
-Everything goes to the container log (`docker logs -f reddit-mod`):
+Everything goes to **two places at once**: `docker logs -f reddit-mod` (stdout) and
+`/logs/reddit-mod.log` inside the container (`./logs/` on the host — mounted as a volume).
 
 - `[http]` one line per request — remote addr, console user, method, path, status
+- `[http:debug]` request query string + user agent (debug level only)
+- `[reddit]` every Reddit API call — method, URL, HTTP status, duration, first 300 chars of
+  the response; token refreshes and their failures (debug level)
+- `[moderate]` every moderation action with the raw Reddit response body (debug level)
 - `[audit]` every action (logins, moderation, mail, rules, wiki sync) — also appended to
   `/data/audit.log` (JSONL) and exportable from the GUI
+- `[error]` unhandled route errors, `[log]` logging problems
 - wiki sync lines + startup banner + waitress server log
+
+`LOG_LEVEL` (env) sets verbosity for both sinks: `debug` | `info` | `warning` | `error`
+(default `info`). `LOG_DIR` (default `/logs`) is where the file goes; the directory is
+created if missing, and if it is not writable the app warns once and keeps logging to stdout.
 
 `/api/modmail/<id>/action` accepts `archive|unarchive|highlight|unhighlight|mute|unmute|read|unread`
 (`days: 3|7|28` for mute).

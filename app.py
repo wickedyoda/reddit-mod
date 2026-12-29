@@ -11,6 +11,7 @@ import os
 import re
 import secrets as pysecrets
 import sqlite3
+import sys
 import threading
 import time
 import urllib.parse
@@ -54,6 +55,44 @@ PW_HISTORY_KEEP = max(0, int(os.environ.get("PW_HISTORY_KEEP", "2") or 2))
 DB_PATH = os.environ.get("CONSOLE_DB", "/data/console.db")
 SECRET_FILE = Path(os.environ.get("SESSION_SECRET_FILE", "/data/session_secret"))
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+# --------------------------------------------------------------------------- logging
+# All log output goes to stdout (docker logs) AND to $LOG_DIR/reddit-mod.log so the
+# container keeps a file copy under /logs. LOG_LEVEL (debug|info|warning|error)
+# controls verbosity for both sinks.
+LOG_DIR = Path(os.environ.get("LOG_DIR", "/logs") or "/logs")
+LOG_LEVEL_NAME = (os.environ.get("LOG_LEVEL", "INFO") or "INFO").strip().upper()
+LOG_LEVEL = getattr(logging, LOG_LEVEL_NAME, None)
+if not isinstance(LOG_LEVEL, int):
+    LOG_LEVEL_NAME, LOG_LEVEL = "INFO", logging.INFO
+LOG_FILE = LOG_DIR / "reddit-mod.log"
+
+
+def setup_logging() -> bool:
+    """Attach stdout + file handlers to the root logger. True when the file is writable."""
+    root = logging.getLogger()
+    root.setLevel(LOG_LEVEL)
+    if root.handlers:
+        return any(isinstance(h, logging.FileHandler) for h in root.handlers)
+    fmt = logging.Formatter("%(message)s")
+    sh = logging.StreamHandler(sys.stdout)
+    sh.setFormatter(fmt)
+    root.addHandler(sh)
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        fh = logging.FileHandler(LOG_FILE, encoding="utf-8")
+        fh.setFormatter(fmt)
+        root.addHandler(fh)
+        return True
+    except OSError as exc:
+        root.warning(f"[log] cannot open {LOG_FILE}: {type(exc).__name__}: {exc} — file logging disabled")
+        return False
+
+
+def log(msg: str, level: str = "info") -> None:
+    """Log through the root logger (stdout + $LOG_DIR/reddit-mod.log), filtered by LOG_LEVEL."""
+    lvl = getattr(logging, str(level).strip().upper(), None)
+    logging.getLogger().log(lvl if isinstance(lvl, int) else logging.INFO, msg)
 BOOT_AUTH_FILE = Path(os.environ.get("WEBGUI_AUTH_FILE", "/run/secrets/webgui_auth"))
 
 AUDIT_FILE = Path(os.environ.get("AUDIT_LOG", "/data/audit.log"))
@@ -372,7 +411,7 @@ def audit_append(entry: dict) -> None:
             # codeql[py/clear-text-storage-sensitive-data]
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
     except Exception as exc:  # noqa: BLE001
-        print(f"audit log write failed: {type(exc).__name__}", flush=True)
+        log(f"audit log write failed: {type(exc).__name__}", "warning")
 
 
 def load_audit_log() -> None:
@@ -386,7 +425,7 @@ def load_audit_log() -> None:
             except Exception:
                 continue
     except Exception as exc:  # noqa: BLE001
-        print(f"audit log read failed: {type(exc).__name__}", flush=True)
+        log(f"audit log read failed: {type(exc).__name__}", "warning")
 
 
 def log_action(action: str, detail: str, ok: bool) -> None:
@@ -401,7 +440,7 @@ def log_action(action: str, detail: str, ok: bool) -> None:
     audit_append(entry)
     # Same reasoning as audit_append above: scalar identifiers only, no credentials.
     # codeql[py/clear-text-logging-sensitive-data]
-    print(f"{entry['at']} [audit] {entry['user']} {entry['action']} {entry['detail']} ok={entry['ok']}", flush=True)
+    log(f"{entry['at']} [audit] {entry['user']} {entry['action']} {entry['detail']} ok={entry['ok']}")
 
 
 # --------------------------------------------------------------------------- sync loop
@@ -431,7 +470,7 @@ class SyncLoop(threading.Thread):
             log_action("wiki:sync", json.dumps(s), s.get("failed", 1) == 0)
         except Exception as exc:  # noqa: BLE001
             wiki_sync.log(SYNC_LOG, f"sync cycle failed: {type(exc).__name__}")
-            print("sync cycle exception:", repr(exc), flush=True)
+            log("sync cycle exception: " + repr(exc), "error")
             LAST_SYNC = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "ok": False, "error": "sync failed — see container log"}
             log_action("wiki:sync", type(exc).__name__, False)
         finally:
@@ -613,6 +652,7 @@ def moderate(thing_id: str, action: str, reason_id: str = "", mod_note: str = ""
         if not reason_ok:
             errors = errors2
     log_action(f"mod:{action}", thing_id + (f" reason={reason_id[:8]}" if reason_id else ""), ok)
+    log(f"[moderate] {action} {thing_id} -> status={st} ok={ok} errors={errors} body={json.dumps(res, ensure_ascii=False)[:400]}", "debug")
     out = {"ok": ok, "status": st, "errors": errors}
     if reason_ok is not None:
         out["reason_ok"] = reason_ok
@@ -728,6 +768,9 @@ def user_action(action: str, username: str, reason: str = "", note: str = "", du
     elif action == "approve_user":
         form = {"name": username, "type": "contributor", "api_type": "json"}
         path = f"/r/{SUBREDDIT}/api/friend"
+    elif action == "unapprove_user":
+        form = {"name": username, "type": "contributor", "api_type": "json"}
+        path = f"/r/{SUBREDDIT}/api/unfriend"
     else:
         return {"ok": False, "error": f"unknown user action {action!r}"}
     st, res = rpost(path, form)
@@ -757,6 +800,7 @@ def modmail_list(limit: int = 25) -> dict:
                 "id": cid,
                 "subject": c.get("subject") or "",
                 "authors": ", ".join(n for n in names if n),
+                "author": (part.get("name") if isinstance(part, dict) else str(part or "")) or (names[0] if names else ""),
                 "participant": part.get("name") if isinstance(part, dict) else str(part or ""),
                 "lastUpdated": iso_to_epoch(c.get("lastUpdated")),
                 "lastUpdatedStr": str(c.get("lastUpdated") or ""),
@@ -801,6 +845,11 @@ def modmail_thread(cid: str) -> dict:
             "state": conv.get("state") or "new",
             "isHighlighted": as_bool(conv.get("isHighlighted")),
             "numMessages": int(conv.get("numMessages") or 0),
+            "author": (
+                (conv.get("participant") or {}).get("name")
+                if isinstance(conv.get("participant"), dict)
+                else str(conv.get("participant") or "")
+            ) or next((m["author"] for m in msgs if m.get("author")), ""),
         },
         "messages": msgs,
     }
@@ -873,10 +922,11 @@ def _log_request(resp):
     try:
         u = getattr(g, "user", None)
         uname = (u or {}).get("username", "-") if isinstance(u, dict) else "-"
-        print(
-            f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} [http] {request.remote_addr} {uname} {request.method} {request.path} -> {resp.status_code}",
-            flush=True,
+        log(
+            f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} [http] {request.remote_addr} {uname} {request.method} {request.path} -> {resp.status_code}"
         )
+        if request.query_string:
+            log(f"[http:debug] {request.method} {request.path}?{request.query_string.decode('utf-8', 'replace')[:200]} ua={request.headers.get('User-Agent', '')[:120]}", "debug")
     except Exception:  # noqa: BLE001
         pass
     return resp
@@ -995,7 +1045,7 @@ def api_error_handler(exc):
 
     if isinstance(exc, HTTPException):
         return exc  # normal 404/405/etc.
-    print(f"[error] {request.method} {request.path} -> {type(exc).__name__}: {exc}", flush=True)
+    log(f"[error] {request.method} {request.path} -> {type(exc).__name__}: {exc}", "error")
     if request.path.startswith("/api/"):
         return jsonify({"ok": False, "error": f"{type(exc).__name__}: {exc}"}), 502
     return ("Internal server error — see the container log", 500)
@@ -1165,7 +1215,7 @@ def api_moderate_bulk():
 def api_useraction():
     body = request.get_json(silent=True) or {}
     action = str(body.get("action", ""))
-    if action not in ("ban", "unban", "mute", "unmute", "approve_user"):
+    if action not in ("ban", "unban", "mute", "unmute", "approve_user", "unapprove_user"):
         return jsonify({"ok": False, "error": f"unknown action {action!r}"}), 400
     res = user_action(
         action,
@@ -1957,6 +2007,7 @@ document.querySelectorAll("nav button").forEach(b=>b.onclick=()=>{
 });
 async function api(p,o){const r=await fetch(p,Object.assign({headers:{"Content-Type":"application/json"}},o||{})); let j={}; try{j=await r.json();}catch(e){} if(r.status===401){location.href="/login";return {ok:false};} if(!r.ok) throw new Error(j.error||("HTTP "+r.status)); return j;}
 async function post(p,b){return api(p,{method:"POST",body:JSON.stringify(b||{})});}
+function errText(r){ if(!r) return "no response"; if(r.error) return String(r.error); if(Array.isArray(r.errors)&&r.errors.length) return r.errors.map(e=>Array.isArray(e)?e.join(": "):String(e)).join("; "); if(r.status) return "Reddit returned HTTP "+r.status; return JSON.stringify(r).slice(0,300); }
 
 // ---- shared metadata (removal reasons / post flairs)
 let REASONS=[], FLAIRS=[];
@@ -2010,6 +2061,14 @@ function renderMQ(d){
     btns.appendChild(mk(it.locked?"Unlock":"Lock","warn",async()=>{const r=await post("/api/moderate",{id:it.id,action:it.locked?"unlock":"lock"}); alert(r.ok?"done":"failed: "+JSON.stringify(r));}));
     btns.appendChild(mk("Ignore reports","",async()=>{const r=await post("/api/moderate",{id:it.id,action:"ignore_reports"}); alert(r.ok?"done":"failed: "+JSON.stringify(r));}));
     if(it.author&&it.author!=="[deleted]"){
+      btns.appendChild(mk("Approve user","ok",async()=>{
+        const r=await post("/api/useraction",{username:it.author,action:"approve_user"});
+        alert(r.ok?"u/"+it.author+" is now an approved user of r/"+SUB:"failed: "+(r.error||errText(r)));
+      }));
+      btns.appendChild(mk("Unapprove user","",async()=>{
+        const r=await post("/api/useraction",{username:it.author,action:"unapprove_user"});
+        alert(r.ok?"u/"+it.author+" removed from approved users":"failed: "+(r.error||errText(r)));
+      }));
       btns.appendChild(mk("Ban author","bad",async()=>{
         const reason=prompt("Ban reason (optional):",""); if(reason===null)return;
         const days=prompt("Duration in days (0 = permanent):","0"); if(days===null)return;
@@ -2060,7 +2119,8 @@ function renderMMList(d){
     card.dataset.cid=c.id;
     const h=el("h3","",(c.subject||"(no subject)")+(c.isInternal?" [mod]" + (c.highlighted?" ★":""):""));
     card.appendChild(h);
-    card.appendChild(el("div","meta","("+c.author+") · "+ago(c.lastUpdated)+" · "+c.numMessages+" msg"+(c.muted?" · muted":"")));
+    const who=c.author||c.authors||c.participant||"unknown";
+    card.appendChild(el("div","meta","u/"+who+" · "+ago(c.lastUpdated)+" · "+c.numMessages+" msg"+(c.muted?" · muted":"")));
     const b=el("button","mini","Open"); b.onclick=(ev)=>{ev.stopPropagation(); openThread(c.id);}; const w=el("div","btns"); w.appendChild(b); card.appendChild(w);
     card.onclick=()=>openThread(c.id);
     box.appendChild(card);
@@ -2089,7 +2149,7 @@ async function openThread(cid){
     card.appendChild(el("h3","",conv.subject||cid));
     card.appendChild(el("div","meta","state: "+(conv.state||"new")+(conv.isHighlighted?" · highlighted":"")));
     const bar=el("div","btns");
-    function act(action,label,cls,extra){const b=el("button","mini "+(cls||""),label); b.onclick=async()=>{b.disabled=true; try{const r=await post("/api/modmail/"+cid+"/action",Object.assign({action:action},extra||{})); if(!r.ok)alert("failed: "+JSON.stringify(r.errors||r)); else openThread(cid);}catch(e){alert(e.message);} b.disabled=false;}; return b;}
+    function act(action,label,cls,extra){const b=el("button","mini "+(cls||""),label); b.onclick=async()=>{b.disabled=true; try{const r=await post("/api/modmail/"+cid+"/action",Object.assign({action:action},extra||{})); if(!r.ok)alert("failed: "+errText(r)); else openThread(cid);}catch(e){alert(e.message);} b.disabled=false;}; return b;}
     bar.appendChild(act(conv.state==="archived"?"unarchive":"archive", conv.state==="archived"?"Unarchive":"Archive","warn"));
     bar.appendChild(act(conv.isHighlighted?"unhighlight":"highlight", conv.isHighlighted?"Unhighlight":"Highlight","warn"));
     bar.appendChild(act("mute","Mute 3d","bad",{days:3}));
@@ -2098,6 +2158,15 @@ async function openThread(cid){
     bar.appendChild(act("unmute","Unmute",""));
     bar.appendChild(act("read","Mark read",""));
     bar.appendChild(act("unread","Mark unread",""));
+    if(conv.author&&conv.author!=="[deleted]"){
+      const au=el("button","mini ok","Approve user");
+      au.title="add u/"+conv.author+" to the approved users of r/"+SUB;
+      au.onclick=async()=>{au.disabled=true; try{const r=await post("/api/useraction",{username:conv.author,action:"approve_user"}); alert(r.ok?"u/"+conv.author+" is now an approved user of r/"+SUB:"failed: "+(r.error||errText(r)));}catch(e){alert(e.message);} au.disabled=false;};
+      bar.appendChild(au);
+      const uu=el("button","mini","Unapprove user");
+      uu.onclick=async()=>{uu.disabled=true; try{const r=await post("/api/useraction",{username:conv.author,action:"unapprove_user"}); alert(r.ok?"u/"+conv.author+" removed from approved users":"failed: "+(r.error||errText(r)));}catch(e){alert(e.message);} uu.disabled=false;};
+      bar.appendChild(uu);
+    }
     card.appendChild(bar);
     d.messages.forEach(m=>{
       const c=el("div","card");
@@ -2118,7 +2187,7 @@ async function openThread(cid){
     const lbH=el("label","meta"); lbH.appendChild(cbH); lbH.appendChild(document.createTextNode(" hide my username (reply as subreddit)"));
     opt.appendChild(lbI); opt.appendChild(lbH);
     const btn=el("button","primary","Send reply"); const msg=el("span","msg");
-    btn.onclick=async()=>{btn.disabled=true; try{const r=await post("/api/modmail/"+cid+"/reply",{body:ta.value,internal:cbI.checked,author_hidden:cbH.checked}); if(r.ok){msg.className="msg ok"; msg.textContent="sent"; ta.value=""; setTimeout(()=>openThread(cid),700);} else {msg.className="msg err"; msg.textContent="failed: "+JSON.stringify(r.errors||r);} }catch(e){msg.className="msg err"; msg.textContent=e.message;} btn.disabled=false;};
+    btn.onclick=async()=>{btn.disabled=true; try{const r=await post("/api/modmail/"+cid+"/reply",{body:ta.value,internal:cbI.checked,author_hidden:cbH.checked}); if(r.ok){msg.className="msg ok"; msg.textContent="sent"; ta.value=""; setTimeout(()=>openThread(cid),700);} else {msg.className="msg err"; msg.textContent="failed: "+errText(r);} }catch(e){msg.className="msg err"; msg.textContent=e.message;} btn.disabled=false;};
     card.appendChild(ta); card.appendChild(opt);
     const row=el("div","formrow"); row.appendChild(btn); row.appendChild(msg); card.appendChild(row);
     t.appendChild(card);
@@ -2146,6 +2215,12 @@ async function loadUserPanel(name){
     else p.appendChild(el("div","meta","not a moderator of r/"+SUB));
     if(u.profile_title) p.appendChild(el("div","meta","profile: "+u.profile_title));
     const prof=el("a","mini","open Reddit profile"); prof.href="https://www.reddit.com/user/"+encodeURIComponent(u.name||name); prof.target="_blank"; prof.rel="noopener"; p.appendChild(prof);
+    const ubtns=el("div","btns");
+    const apB=el("button","mini ok","Approve user"); apB.title="add to the approved users of r/"+SUB;
+    apB.onclick=async()=>{apB.disabled=true; try{const r=await post("/api/useraction",{username:u.name||name,action:"approve_user"}); alert(r.ok?"u/"+(u.name||name)+" is now an approved user of r/"+SUB:"failed: "+(r.error||errText(r)));}catch(e){alert(e.message);} apB.disabled=false;};
+    const unB=el("button","mini","Unapprove user");
+    unB.onclick=async()=>{unB.disabled=true; try{const r=await post("/api/useraction",{username:u.name||name,action:"unapprove_user"}); alert(r.ok?"u/"+(u.name||name)+" removed from approved users":"failed: "+(r.error||errText(r)));}catch(e){alert(e.message);} unB.disabled=false;};
+    ubtns.appendChild(apB); ubtns.appendChild(unB); p.appendChild(ubtns);
     p.appendChild(el("div","meta","recent posts"));
     (d.posts||[]).forEach(x=>{const a=el("a","mini",(x.title||"(untitled)").slice(0,60)); a.href=x.permalink; a.target="_blank"; a.rel="noopener"; a.title="r/"+x.subreddit+" · score "+x.score; const w=el("div"); w.appendChild(a); p.appendChild(w);});
     if(!(d.posts||[]).length) p.appendChild(el("div","meta","(none)"));
@@ -2283,7 +2358,7 @@ document.getElementById("mi-send").onclick=async()=>{
   const perms=Array.from(document.querySelectorAll(".mi-perm:checked")).map(x=>x.value);
   const m=document.getElementById("mi-msg"); m.className="msg"; m.textContent="…";
   try{const r=await post("/api/moderatorinvite",{username:document.getElementById("mi-name").value, permissions: perms.length?perms:null});
-    m.className="msg "+(r.ok?"ok":"err"); m.textContent=r.ok?"invited":"failed: "+(r.error||JSON.stringify(r.errors||r));
+    m.className="msg "+(r.ok?"ok":"err"); m.textContent=r.ok?"invited":"failed: "+(r.error||errText(r));
   }catch(e){m.className="msg err"; m.textContent=e.message;}
 };
 
@@ -2318,9 +2393,10 @@ async function ipLoad(fullname){
     }
     function mk(label,cls,fn){const b=document.createElement("button"); b.className=cls; b.textContent=label; b.onclick=async()=>{b.disabled=true; msg.className="msg"; msg.textContent="…"; try{await fn();}catch(e){msg.className="msg err"; msg.textContent=e.message;} b.disabled=false;}; return b;}
     function refreshed(ok){if(ok){setTimeout(()=>ipLoad(IP_CUR),600); if(document.getElementById("tab-modqueue").classList.contains("on"))loadMQ();}}
-    tools.appendChild(mk("Approve","ok",async()=>{const r=await post("/api/moderate",{id:it.id,action:"approve"}); msg.className="msg "+(r.ok?"ok":"err"); msg.textContent=r.ok?"approved":"failed: "+JSON.stringify(r.errors||r); refreshed(r.ok);}));
-    tools.appendChild(mk("Deny (remove)","bad",async()=>{const b={id:it.id,action:"remove"}; const rs=tools.querySelector("select"); if(rs&&rs.value)b.reason_id=rs.value; const r=await post("/api/moderate",b); msg.className="msg "+(r.ok?"ok":"err"); msg.textContent=r.ok?"removed":"failed: "+JSON.stringify(r.errors||r); refreshed(r.ok);}));
-    tools.appendChild(mk("Spam","bad",async()=>{const r=await post("/api/moderate",{id:it.id,action:"spam"}); msg.className="msg "+(r.ok?"ok":"err"); msg.textContent=r.ok?"spammed":"failed: "+JSON.stringify(r.errors||r); refreshed(r.ok);}));
+    tools.appendChild(mk("Approve","ok",async()=>{const r=await post("/api/moderate",{id:it.id,action:"approve"}); msg.className="msg "+(r.ok?"ok":"err"); msg.textContent=r.ok?"approved":"failed: "+errText(r); refreshed(r.ok);}));
+    tools.appendChild(mk("Deny (remove)","bad",async()=>{const b={id:it.id,action:"remove"}; const rs=tools.querySelector("select"); if(rs&&rs.value)b.reason_id=rs.value; const r=await post("/api/moderate",b); msg.className="msg "+(r.ok?"ok":"err"); msg.textContent=r.ok?"removed":"failed: "+errText(r); refreshed(r.ok);}));
+    tools.appendChild(mk("Spam","bad",async()=>{const r=await post("/api/moderate",{id:it.id,action:"spam"}); msg.className="msg "+(r.ok?"ok":"err"); msg.textContent=r.ok?"spammed":"failed: "+errText(r); refreshed(r.ok);}));
+    if(it.author&&it.author!=="[deleted]") tools.appendChild(mk("Approve user","ok",async()=>{const r=await post("/api/useraction",{username:it.author,action:"approve_user"}); msg.className="msg "+(r.ok?"ok":"err"); msg.textContent=r.ok?"u/"+it.author+" approved as a user":"failed: "+errText(r);}));
     if(document.getElementById("tab-modqueue").classList.contains("on")){/* keep drawer over the queue */}
   }catch(e){pane.innerHTML='<div class="card"><div class="meta error">error: '+ipEsc(e.message)+'</div></div>'+ipBar();}
 }
@@ -2351,8 +2427,10 @@ setInterval(()=>{if(document.getElementById("tab-modqueue").classList.contains("
 
 
 def main():
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
-    print(f"reddit-mod console starting: r/{SUBREDDIT} db={DB_PATH} audit={AUDIT_FILE} idle={IDLE_TIMEOUT}s trust_proxy={TRUST_PROXY}", flush=True)
+    file_ok = setup_logging()
+    log(f"reddit-mod console starting: r/{SUBREDDIT} db={DB_PATH} audit={AUDIT_FILE} idle={IDLE_TIMEOUT}s trust_proxy={TRUST_PROXY} log_level={LOG_LEVEL_NAME} log_file={LOG_FILE}")
+    if not file_ok:
+        log(f"[log] file logging unavailable for {LOG_FILE}", "warning")
     load_audit_log()
     loop.start()
     try:
