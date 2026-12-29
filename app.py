@@ -230,6 +230,19 @@ def set_user_password(uid: int, replacement: str):
 def init_db() -> None:
     conn = db()
     conn.execute(
+        """CREATE TABLE IF NOT EXISTS subreddits (
+            name TEXT PRIMARY KEY COLLATE NOCASE,
+            created_at TEXT NOT NULL
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS user_subs (
+            user_id INTEGER NOT NULL,
+            subreddit TEXT NOT NULL COLLATE NOCASE,
+            PRIMARY KEY (user_id, subreddit)
+        )"""
+    )
+    conn.execute(
         """CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             username TEXT UNIQUE NOT NULL COLLATE NOCASE,
@@ -259,6 +272,11 @@ def init_db() -> None:
         "UPDATE users SET pw_set_at=? WHERE pw_set_at IS NULL OR pw_set_at=''",
         (_now_iso(),),
     )
+    # The subreddit from $SUBREDDIT is always registered; existing console users are granted
+    # it once so mods keep working after the multi-subreddit migration (admins see all anyway).
+    conn.execute("INSERT OR IGNORE INTO subreddits (name, created_at) VALUES (?,?)", (SUBREDDIT, _now_iso()))
+    if conn.execute("SELECT COUNT(*) FROM user_subs").fetchone()[0] == 0:
+        conn.execute("INSERT OR IGNORE INTO user_subs (user_id, subreddit) SELECT id, ? FROM users", (SUBREDDIT,))
     conn.commit()
     if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0 and BOOT_AUTH_FILE.exists():
         raw = BOOT_AUTH_FILE.read_text().strip()
@@ -350,6 +368,71 @@ def current_user():
     return None
 
 
+REDDIT_ME = ""
+
+
+def reddit_me() -> str:
+    """The Reddit account the console is authenticated as (cached, used for mod checks)."""
+    global REDDIT_ME
+    if REDDIT_ME:
+        return REDDIT_ME
+    try:
+        st, j = rget("/api/v1/me?raw_json=1")
+    except Exception as exc:  # noqa: BLE001 — token/network problems must not 502 the route
+        log(f"[reddit] /api/v1/me failed: {type(exc).__name__}", "warning")
+        return REDDIT_ME
+    if st == 200 and isinstance(j, dict) and j.get("name"):
+        REDDIT_ME = str(j["name"])
+    return REDDIT_ME
+
+
+def all_subs() -> list:
+    """Every subreddit registered in the console."""
+    conn = db()
+    try:
+        return [r["name"] for r in conn.execute("SELECT name FROM subreddits ORDER BY name COLLATE NOCASE").fetchall()]
+    finally:
+        conn.close()
+
+
+def user_sub_list(uid: int, role: str) -> list:
+    """Subreddits a console user may moderate. Admins get every sub in the app."""
+    subs = all_subs()
+    if role == "admin":
+        return subs
+    conn = db()
+    try:
+        rows = conn.execute("SELECT subreddit FROM user_subs WHERE user_id=?", (uid,)).fetchall()
+    finally:
+        conn.close()
+    mine = {r["subreddit"].lower() for r in rows}
+    return [x for x in subs if x.lower() in mine]
+
+
+def pick_known_subs(want) -> list:
+    """Intersect a requested subreddit list with the subreddits attached to this app."""
+    if not isinstance(want, list):
+        return []
+    known = {x.lower(): x for x in all_subs()}
+    return [known[str(x).strip().lower()] for x in want if str(x).strip().lower() in known]
+
+
+def current_sub() -> str | None:
+    """The subreddit this request acts on: session choice validated against the user's
+    allowed list, falling back to the default SUBREDDIT (when allowed) or the first allowed."""
+    u = g.get("user")
+    if not u:
+        return None
+    allowed = user_sub_list(u["id"], u["role"])
+    if not allowed:
+        return None
+    pick = session.get("sub")
+    if not pick or pick.lower() not in {x.lower() for x in allowed}:
+        pick = next((x for x in allowed if x.lower() == SUBREDDIT.lower()), allowed[0])
+        session["sub"] = pick
+    return pick
+
+
 def login_required(admin: bool = False, allow_password_page: bool = False):
     def deco(fn):
         @wraps(fn)
@@ -373,6 +456,10 @@ def login_required(admin: bool = False, allow_password_page: bool = False):
                 if request.path not in ("/account", "/logout"):
                     return redirect(f"/account?forced={pw_days_left(u)}")
             g.user = u
+            if current_sub() is None and request.path not in ("/account", "/logout"):
+                if request.path.startswith("/api/"):
+                    return jsonify({"ok": False, "error": "no subreddits assigned to your account — ask an admin"}), 403
+                return ("No subreddits are assigned to your console account yet. Ask an admin to grant access.", 403)
             return fn(*a, **k)
 
         return wrapper
@@ -555,7 +642,7 @@ def modqueue(limit: int = 50, category: str = "needs_review") -> dict:
     if not spec:
         return {"ok": False, "status": 400, "error": "unknown mod queue category"}
     endpoint, label = spec
-    st, j = rget(f"/r/{SUBREDDIT}/{endpoint}?limit={limit}&raw_json=1")
+    st, j = rget(f"/r/{current_sub()}/{endpoint}?limit={limit}&raw_json=1")
     if st != 200:
         return {"ok": False, "status": st, "error": str(j)[:300]}
     items = []
@@ -600,7 +687,7 @@ def _ml_clean(v) -> str:
 
 
 def modlog(limit: int = 30) -> dict:
-    st, j = rget(f"/r/{SUBREDDIT}/about/log?limit={limit}&raw_json=1")
+    st, j = rget(f"/r/{current_sub()}/about/log?limit={limit}&raw_json=1")
     if st != 200:
         return {"ok": False, "status": st, "error": str(j)[:300]}
     out = []
@@ -624,7 +711,7 @@ def modlog(limit: int = 30) -> dict:
                 "target_fullname": fullname,
                 "content_kind": "comment" if fullname.startswith("t1_") else ("post" if fullname.startswith("t3_") else ""),
                 "permalink": ("https://www.reddit.com" + permalink) if permalink else "",
-                "modlog_url": f"https://old.reddit.com/r/{SUBREDDIT}/about/log/?type={action}" if action else f"https://old.reddit.com/r/{SUBREDDIT}/about/log/",
+                "modlog_url": f"https://old.reddit.com/r/{current_sub()}/about/log/?type={action}" if action else f"https://old.reddit.com/r/{current_sub()}/about/log/",
             }
         )
     return {"ok": True, "items": out}
@@ -692,7 +779,7 @@ def perms_string(perms):
 
 
 def removal_reasons() -> dict:
-    st, j = rget(f"/api/v1/{SUBREDDIT}/removal_reasons")
+    st, j = rget(f"/api/v1/{current_sub()}/removal_reasons")
     if st != 200 or not isinstance(j, dict):
         return {"ok": False, "status": st, "error": str(j)[:200]}
     data = j.get("data") or {}
@@ -705,7 +792,7 @@ def removal_reasons() -> dict:
 
 
 def link_flairs() -> dict:
-    st, j = rget(f"/r/{SUBREDDIT}/api/link_flair_v2")
+    st, j = rget(f"/r/{current_sub()}/api/link_flair_v2")
     if st != 200 or not isinstance(j, list):
         return {"ok": False, "status": st, "error": str(j)[:200]}
     out = [
@@ -723,7 +810,7 @@ def set_flair(link: str, template_id: str, text: str = "") -> dict:
     form = {"link": link, "flair_template_id": template_id}
     if text:
         form["text"] = text
-    st, res = rpost(f"/r/{SUBREDDIT}/api/selectflair/", form)
+    st, res = rpost(f"/r/{current_sub()}/api/selectflair/", form)
     errors = post_errors(res)
     ok = st == 200 and not errors
     log_action("flair:set", f"{link} -> {template_id[:12]}", ok)
@@ -735,7 +822,7 @@ def moderator_invite(username: str, perms) -> dict:
     if not username:
         return {"ok": False, "error": "username required"}
     form = {"name": username, "type": "moderator_invite", "permissions": perms_string(perms), "api_type": "json"}
-    st, res = rpost(f"/r/{SUBREDDIT}/api/friend/", form)
+    st, res = rpost(f"/r/{current_sub()}/api/friend/", form)
     errors = post_errors(res)
     ok = st == 200 and not errors
     log_action("mod:invite", f"{username} ({form['permissions'][:40]})", ok)
@@ -747,7 +834,7 @@ def moderator_remove(username: str) -> dict:
     if not username:
         return {"ok": False, "error": "username required"}
     form = {"name": username, "type": "moderator", "api_type": "json"}
-    st, res = rpost(f"/r/{SUBREDDIT}/api/unfriend/", form)
+    st, res = rpost(f"/r/{current_sub()}/api/unfriend/", form)
     errors = post_errors(res)
     ok = st == 200 and not errors
     log_action("mod:remove", username, ok)
@@ -765,22 +852,22 @@ def user_action(action: str, username: str, reason: str = "", note: str = "", du
             form["duration"] = str(int(duration or 0))
         except Exception:
             form["duration"] = "0"
-        path = f"/r/{SUBREDDIT}/api/friend"
+        path = f"/r/{current_sub()}/api/friend"
     elif action == "unban":
         form = {"name": username, "type": "banned", "api_type": "json"}
-        path = f"/r/{SUBREDDIT}/api/unfriend"
+        path = f"/r/{current_sub()}/api/unfriend"
     elif action == "mute":
         form = {"name": username, "type": "muted", "api_type": "json"}
-        path = f"/r/{SUBREDDIT}/api/friend"
+        path = f"/r/{current_sub()}/api/friend"
     elif action == "unmute":
         form = {"name": username, "type": "muted", "api_type": "json"}
-        path = f"/r/{SUBREDDIT}/api/unfriend"
+        path = f"/r/{current_sub()}/api/unfriend"
     elif action == "approve_user":
         form = {"name": username, "type": "contributor", "api_type": "json"}
-        path = f"/r/{SUBREDDIT}/api/friend"
+        path = f"/r/{current_sub()}/api/friend"
     elif action == "unapprove_user":
         form = {"name": username, "type": "contributor", "api_type": "json"}
-        path = f"/r/{SUBREDDIT}/api/unfriend"
+        path = f"/r/{current_sub()}/api/unfriend"
     else:
         return {"ok": False, "error": f"unknown user action {action!r}"}
     st, res = rpost(path, form)
@@ -907,9 +994,9 @@ def modmail_action(cid: str, action: str, days: int = 3) -> dict:
 
 
 def sub_info() -> dict:
-    st, about = rget(f"/r/{SUBREDDIT}/about?raw_json=1")
-    st_m, mods = rget(f"/r/{SUBREDDIT}/about/moderators?raw_json=1")
-    st_r, rules = rget(f"/r/{SUBREDDIT}/about/rules?raw_json=1")
+    st, about = rget(f"/r/{current_sub()}/about?raw_json=1")
+    st_m, mods = rget(f"/r/{current_sub()}/about/moderators?raw_json=1")
+    st_r, rules = rget(f"/r/{current_sub()}/about/rules?raw_json=1")
     d = (about.get("data") or {}) if st == 200 else {}
     modchildren = ((mods.get("data") or {}).get("children") or []) if st_m == 200 else []
     modlist = [m.get("name") for m in modchildren]
@@ -1073,7 +1160,7 @@ def healthz():
 def _render_page(tab: str = "modqueue"):
     row = user_row(uid=g.user["id"], with_secret=True) or g.user
     age = pw_age_days(row)
-    html = HTML.replace("__SUB__", SUBREDDIT).replace("__USER__", g.user["username"]).replace("__ROLE__", g.user["role"])
+    html = HTML.replace("__SUB__", current_sub() or SUBREDDIT).replace("__USER__", g.user["username"]).replace("__ROLE__", g.user["role"])
     html = html.replace("__ADMIN__", "1" if g.user["role"] == "admin" else "0").replace("__TAB__", tab)
     html = html.replace("__PWMIN__", str(PW_MIN_LENGTH))
     html = html.replace(
@@ -1102,7 +1189,7 @@ def users_page():
 def api_status():
     return jsonify(
         {
-            "subreddit": SUBREDDIT,
+            "subreddit": current_sub(),
             "repo": wiki_sync.REPO,
             "branch": wiki_sync.BRANCH,
             "interval": INTERVAL,
@@ -1240,7 +1327,7 @@ def api_useraction():
 
 
 def rules_raw() -> list:
-    st, rules = rget(f"/r/{SUBREDDIT}/about/rules?raw_json=1")
+    st, rules = rget(f"/r/{current_sub()}/about/rules?raw_json=1")
     if st != 200 or not isinstance(rules, dict):
         return []
     out = []
@@ -1280,7 +1367,7 @@ def api_rules_add():
         return jsonify({"ok": False, "error": "kind must be link, comment or all"}), 400
     st, res = rpost(
         "/api/add_subreddit_rule",
-        {"r": SUBREDDIT, "short_name": short, "description": desc, "kind": kind, "violation_reason": viol, "api_type": "json"},
+        {"r": current_sub(), "short_name": short, "description": desc, "kind": kind, "violation_reason": viol, "api_type": "json"},
     )
     errors = post_errors(res)
     ok = st == 200 and not errors
@@ -1304,7 +1391,7 @@ def api_rules_update():
         return jsonify({"ok": False, "error": "kind must be link, comment or all"}), 400
     st, res = rpost(
         "/api/update_subreddit_rule",
-        {"r": SUBREDDIT, "old_short_name": old, "short_name": short, "description": desc, "kind": kind,
+        {"r": current_sub(), "old_short_name": old, "short_name": short, "description": desc, "kind": kind,
          "violation_reason": viol, "api_type": "json"},
     )
     errors = post_errors(res)
@@ -1320,7 +1407,7 @@ def api_rules_remove():
     short = str(body.get("short_name", "")).strip()
     if not short:
         return jsonify({"ok": False, "error": "short_name required"}), 400
-    st, res = rpost("/api/remove_subreddit_rule", {"r": SUBREDDIT, "short_name": short, "api_type": "json"})
+    st, res = rpost("/api/remove_subreddit_rule", {"r": current_sub(), "short_name": short, "api_type": "json"})
     errors = post_errors(res)
     ok = st == 200 and not errors
     log_action("rules:remove", short, ok)
@@ -1462,7 +1549,7 @@ def api_subinfo():
 def sub_mod_perms(reddit_name: str):
     """Return the moderator permission list for u/<reddit_name> on r/<SUBREDDIT>, or None if not a mod."""
     name = reddit_name.strip().lstrip("u/").lower()
-    st, mods = rget(f"/r/{SUBREDDIT}/about/moderators?raw_json=1")
+    st, mods = rget(f"/r/{current_sub()}/about/moderators?raw_json=1")
     if st != 200:
         return None
     for m in (mods.get("data") or {}).get("children") or []:
@@ -1622,6 +1709,105 @@ def api_change_password():
 
 
 # --------------------------------------------------------------------------- routes: console users (admin)
+@app.get("/api/subs")
+@login_required()
+def api_subs():
+    u = g.user
+    cur = current_sub()
+    return jsonify({
+        "ok": True,
+        "current": cur,
+        "admin": u["role"] == "admin",
+        "items": [{"name": x, "current": x == cur} for x in user_sub_list(u["id"], u["role"])],
+    })
+
+
+@app.post("/api/sub")
+@login_required()
+def api_sub_select():
+    """Switch the subreddit this session moderates."""
+    body = request.get_json(silent=True) or {}
+    want = str(body.get("sub", "")).strip().lstrip("/").removeprefix("r/")
+    allowed = user_sub_list(g.user["id"], g.user["role"])
+    match = next((x for x in allowed if x.lower() == want.lower()), None)
+    if not match:
+        return jsonify({"ok": False, "error": "not allowed to moderate that subreddit"}), 403
+    session["sub"] = match
+    log_action("console:switch_sub", match, True)
+    return jsonify({"ok": True, "current": match})
+
+
+@app.get("/api/subs/all")
+@login_required(admin=True)
+def api_subs_all():
+    conn = db()
+    rows = conn.execute("SELECT name, created_at FROM subreddits ORDER BY name COLLATE NOCASE").fetchall()
+    counts = {r["subreddit"].lower(): r["n"] for r in conn.execute("SELECT subreddit, COUNT(*) AS n FROM user_subs GROUP BY subreddit").fetchall()}
+    conn.close()
+    cur = current_sub()
+    return jsonify({
+        "ok": True,
+        "current": cur,
+        "items": [
+            {"name": r["name"], "created_at": r["created_at"], "users": counts.get(r["name"].lower(), 0), "default": r["name"].lower() == SUBREDDIT.lower()}
+            for r in rows
+        ],
+    })
+
+
+SUB_NAME_RE = re.compile(r"^[A-Za-z0-9_]{2,21}$")
+
+
+@app.post("/api/subs/add")
+@login_required(admin=True)
+def api_subs_add():
+    body = request.get_json(silent=True) or {}
+    name = str(body.get("name", "")).strip().lstrip("/")
+    if name.lower().startswith("r/"):
+        name = name[2:]
+    if not SUB_NAME_RE.match(name):
+        return jsonify({"ok": False, "error": "subreddit name must be 2-21 characters of letters, digits or _"}), 400
+    # the console can only moderate a subreddit its Reddit account is a moderator of
+    me = reddit_me()
+    if not me:
+        return jsonify({"ok": False, "error": "could not determine the console's Reddit account (/api/v1/me failed)"}), 502
+    try:
+        st, mods = rget(f"/r/{name}/about/moderators?raw_json=1")
+    except Exception:  # noqa: BLE001
+        return jsonify({"ok": False, "error": f"could not read r/{name}'s moderator list right now — try again"}), 502
+    if st != 200:
+        return jsonify({"ok": False, "error": f"could not read r/{name} (HTTP {st}) — check the subreddit name"}), 400
+    mod_names = {(m.get("name") or "").lower() for m in ((mods.get("data") or {}).get("children") or [])}
+    if me.lower() not in mod_names:
+        return jsonify({"ok": False, "error": f"u/{me} is not a moderator of r/{name} — add it to that subreddit's mod list, then attach it here"}), 400
+    conn = db()
+    try:
+        conn.execute("INSERT INTO subreddits (name, created_at) VALUES (?,?)", (name, _now_iso()))
+        conn.commit()
+    except sqlite3.IntegrityError:
+        return jsonify({"ok": False, "error": "that subreddit is already in the app"}), 409
+    finally:
+        conn.close()
+    log_action("console:add_sub", name, True)
+    return jsonify({"ok": True, "name": name})
+
+
+@app.delete("/api/subs/<name>")
+@login_required(admin=True)
+def api_subs_delete(name):
+    if name.lower() == SUBREDDIT.lower():
+        return jsonify({"ok": False, "error": "cannot remove the default subreddit"}), 400
+    conn = db()
+    r = conn.execute("DELETE FROM subreddits WHERE name=?", (name,))
+    conn.execute("DELETE FROM user_subs WHERE lower(subreddit)=lower(?)", (name,))
+    conn.commit()
+    conn.close()
+    if not r.rowcount:
+        return jsonify({"ok": False, "error": "not found"}), 404
+    log_action("console:remove_sub", name, True)
+    return jsonify({"ok": True})
+
+
 @app.get("/api/users")
 @login_required(admin=True)
 def api_users():
@@ -1629,14 +1815,25 @@ def api_users():
     rows = conn.execute(
         "SELECT id,username,role,active,created_at,last_login,reddit_name,pw_set_at,must_change_pw FROM users ORDER BY id"
     ).fetchall()
+    assigned: dict = {}
+    for r in conn.execute("SELECT user_id, subreddit FROM user_subs").fetchall():
+        assigned.setdefault(r["user_id"], []).append(r["subreddit"])
     conn.close()
     items = []
     for r in rows:
         d = dict(r)
         d["pw_age_days"] = pw_age_days(d)
         d["pw_expired"] = pw_expired(d)
+        d["subs"] = sorted(assigned.get(d["id"], []), key=str.lower)
         items.append(d)
-    return jsonify({"ok": True, "policy": pw_policy_text(), "max_age_days": PW_MAX_AGE_DAYS, "items": items})
+    return jsonify({
+        "ok": True,
+        "policy": pw_policy_text(),
+        "max_age_days": PW_MAX_AGE_DAYS,
+        "current_sub": current_sub(),
+        "all_subs": all_subs(),
+        "items": items,
+    })
 
 
 @app.post("/api/users")
@@ -1648,6 +1845,10 @@ def api_users_add():
     role = str(body.get("role", "mod"))
     reddit_name = str(body.get("reddit_name", "")).strip().lstrip("u/")
     must_change = 1 if body.get("must_change") else 0
+    subs_to_give = pick_known_subs(body.get("subs"))
+    if not subs_to_give:
+        cur = current_sub()
+        subs_to_give = [cur] if cur else []
     problems = pw_problems(credential)
     if not username or len(username) < 2 or problems:
         why = ("username (>=2) and " if not username or len(username) < 2 else "") + (
@@ -1658,30 +1859,33 @@ def api_users_add():
     if reddit_name:
         perms = sub_mod_perms(reddit_name)
         if perms is None:
-            return jsonify({"ok": False, "error": f"u/{reddit_name} is not a moderator of r/{SUBREDDIT}"}), 400
+            return jsonify({"ok": False, "error": f"u/{reddit_name} is not a moderator of r/{current_sub()}"}), 400
         role = role_from_perms(perms)
     elif role not in ("admin", "mod"):
         return jsonify({"ok": False, "error": "role must be admin or mod"}), 400
     conn = db()
     try:
-        conn.execute(
+        cur = conn.execute(
             "INSERT INTO users (username,password_hash,role,active,created_at,reddit_name,pw_set_at,must_change_pw) VALUES (?,?,?,?,?,?,?,?)",
             (username, generate_password_hash(credential), role, 1, _now_iso(), reddit_name or None, _now_iso(), must_change),
         )
+        new_id = cur.lastrowid
+        for sub_name in subs_to_give:
+            conn.execute("INSERT OR IGNORE INTO user_subs (user_id, subreddit) VALUES (?,?)", (new_id, sub_name))
         conn.commit()
     except sqlite3.IntegrityError:
         return jsonify({"ok": False, "error": "username exists"}), 409
     finally:
         conn.close()
     log_action("console:add_user", f"{username}:{role}" + (f" reddit=u/{reddit_name} perms={','.join(perms or [])}" if reddit_name else ""), True)
-    return jsonify({"ok": True, "role": role, "reddit_name": reddit_name, "perms": perms or []})
+    return jsonify({"ok": True, "role": role, "reddit_name": reddit_name, "perms": perms or [], "subs": subs_to_give})
 
 
 @app.post("/api/users/sync")
 @login_required(admin=True)
 def api_users_sync():
     """Re-read r/<sub>/about/moderators and mirror each linked console user's role from it."""
-    st, mods = rget(f"/r/{SUBREDDIT}/about/moderators?raw_json=1")
+    st, mods = rget(f"/r/{current_sub()}/about/moderators?raw_json=1")
     if st != 200:
         return jsonify({"ok": False, "error": f"could not read moderators (HTTP {st})"}), 502
     perms_map = {
@@ -1689,9 +1893,13 @@ def api_users_sync():
         for m in ((mods.get("data") or {}).get("children") or [])
     }
     conn = db()
+    this_sub = current_sub()
+    assigned = {r["user_id"] for r in conn.execute("SELECT user_id FROM user_subs WHERE subreddit=?", (this_sub,)).fetchall()}
     rows = conn.execute("SELECT id,username,reddit_name,role FROM users WHERE reddit_name IS NOT NULL AND reddit_name<>''").fetchall()
     changed, disabled, unchanged = [], [], 0
     for r in rows:
+        if r["role"] == "admin" or r["id"] not in assigned:
+            continue
         key = (r["reddit_name"] or "").lower()
         if key not in perms_map:
             conn.execute("UPDATE users SET active=0 WHERE id=?", (r["id"],))
@@ -1741,6 +1949,28 @@ def api_users_require_pw_change(uid):
         return jsonify({"ok": False, "error": "not found"}), 404
     log_action("console:require_pw_change", f"{uid}:{value}", True)
     return jsonify({"ok": True, "must_change_pw": bool(value)})
+
+
+@app.post("/api/users/<int:uid>/subs")
+@login_required(admin=True)
+def api_users_subs(uid):
+    """Replace the subreddits a console user may moderate (admins always see every sub)."""
+    body = request.get_json(silent=True) or {}
+    want = body.get("subs")
+    if not isinstance(want, list):
+        return jsonify({"ok": False, "error": "subs must be a list"}), 400
+    chosen = pick_known_subs(want)
+    conn = db()
+    if not conn.execute("SELECT 1 FROM users WHERE id=?", (uid,)).fetchone():
+        conn.close()
+        return jsonify({"ok": False, "error": "not found"}), 404
+    conn.execute("DELETE FROM user_subs WHERE user_id=?", (uid,))
+    for sub_name in chosen:
+        conn.execute("INSERT OR IGNORE INTO user_subs (user_id, subreddit) VALUES (?,?)", (uid, sub_name))
+    conn.commit()
+    conn.close()
+    log_action("console:set_subs", f"{uid}:{','.join(chosen)}", True)
+    return jsonify({"ok": True, "subs": chosen})
 
 
 @app.post("/api/users/<int:uid>/role")
@@ -1890,7 +2120,7 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
 </style></head>
 <body>
 <div id="item-pane" aria-live="polite"></div>
-<header><img class="logo" src="/logo.png" alt="" width="32" height="32"><h1>r/glinet mod console</h1><span id="who">__SUB__ · signed in as <b>__USER__</b> (__ROLE__) · password __PWAGE__</span>
+<header><img class="logo" src="/logo.png" alt="" width="32" height="32"><h1>mod console</h1><span id="sub-pick" style="display:none" title="subreddit you are moderating"><select id="sub-select"></select></span><span id="who">__SUB__ · signed in as <b>__USER__</b> (__ROLE__) · password __PWAGE__</span>
 <a class="mini" href="/">Home</a>
 <a class="mini" id="admin-options" href="/users" style="display:none">Admin options</a>
 <a class="mini" href="/account">Password</a>
@@ -1900,6 +2130,7 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
   <button data-tab="modmail">Modmail</button>
   <button data-tab="modlog">Mod log</button>
   <button data-tab="users" id="nav-users">Users</button>
+  <button data-tab="subs" id="nav-subs">Subreddits</button>
   <button data-tab="sync">Wiki sync</button>
   <button data-tab="sub">Subreddit</button>
 </nav>
@@ -1960,6 +2191,20 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
     <div class="meta">If a <b>reddit name</b> is given, the role is copied from r/glinet's moderator list (permission <code>all</code> or <code>config</code> → admin, otherwise mod) and the user must be a moderator of r/glinet. "Sync mod perms" re-reads the mod list: role updates follow their current permissions, and a console user who is no longer a mod gets disabled.</div>
   </div>
   <div class="card" id="users-denied" style="display:none"><div class="meta">Admin only — ask an admin for an account or a role change.</div></div>
+
+</section>
+<section id="tab-subs">
+  <div class="card" id="subs-admin-card">
+    <div class="row"><div class="meta" id="subs-status">loading…</div></div>
+    <div class="formrow">
+      <input id="subs-new" placeholder="subreddit name, e.g. CentralLouisiana" autocomplete="off">
+      <button class="primary" id="subs-add">Attach subreddit</button>
+      <span class="msg" id="subs-msg"></span>
+    </div>
+    <div id="subs-list"></div>
+    <div class="meta">Attaching checks that the console's Reddit account is a moderator of that subreddit. Admins can moderate every attached subreddit; a mod only the subreddits ticked on their user row (Users tab). The default subreddit keeps the wiki sync.</div>
+  </div>
+  <div class="card" id="subs-denied" style="display:none"><div class="meta">Admin only — ask an admin to attach a subreddit.</div></div>
 </section>
 <section id="tab-sync">
   <div class="card">
@@ -2015,7 +2260,7 @@ document.querySelectorAll("nav button").forEach(b=>b.onclick=()=>{
   document.querySelectorAll("nav button").forEach(x=>x.classList.remove("on"));
   document.querySelectorAll("main section").forEach(x=>x.classList.remove("on"));
   b.classList.add("on"); document.getElementById("tab-"+b.dataset.tab).classList.add("on");
-  if(b.dataset.tab==="modmail") loadMM(); if(b.dataset.tab==="modlog") loadML(); if(b.dataset.tab==="users") loadUsers(); if(b.dataset.tab==="sub"){loadSub(); loadRules();}
+  if(b.dataset.tab==="modmail") loadMM(); if(b.dataset.tab==="modlog") loadML(); if(b.dataset.tab==="users") loadUsers(); if(b.dataset.tab==="subs") loadSubsTab(); if(b.dataset.tab==="sub"){loadSub(); loadRules();}
 });
 async function api(p,o){const r=await fetch(p,Object.assign({headers:{"Content-Type":"application/json"}},o||{})); let j={}; try{j=await r.json();}catch(e){} if(r.status===401){location.href="/login";return {ok:false};} if(!r.ok) throw new Error(j.error||("HTTP "+r.status)); return j;}
 async function post(p,b){return api(p,{method:"POST",body:JSON.stringify(b||{})});}
@@ -2263,6 +2508,52 @@ function renderML(d){
 async function loadML(){try{renderML(await api("/api/modlog"));}catch(e){document.getElementById("ml-status").textContent="error: "+e.message;}}
 
 // ---- users (admin)
+async function loadSubs(){
+  try{
+    const d=await api("/api/subs");
+    if(!d.ok||!(d.items||[]).length) return;
+    const sel=document.getElementById("sub-select"); sel.textContent="";
+    d.items.forEach(s=>{const o=el("option","","r/"+s.name); o.value=s.name; if(s.current)o.selected=true; sel.appendChild(o);});
+    document.getElementById("sub-pick").style.display="";
+    sel.onchange=async()=>{ try{const r=await post("/api/sub",{sub:sel.value}); if(!r.ok){alert(errText(r)); return;} location.reload();}catch(e){alert(e.message);} };
+  }catch(e){}
+}
+async function loadSubsTab(){
+  const card=document.getElementById("subs-admin-card"), denied=document.getElementById("subs-denied");
+  if(!ADMIN){ card.style.display="none"; denied.style.display=""; return; }
+  card.style.display=""; denied.style.display="none";
+  const box=document.getElementById("subs-list"), st=document.getElementById("subs-status");
+  try{
+    const d=await api("/api/subs/all");
+    if(!d.ok){ st.textContent="error: "+errText(d); return; }
+    st.textContent=d.items.length+" subreddit(s) attached";
+    box.textContent="";
+    const tb=el("table"); const hr=el("tr"); ["subreddit","users assigned","added","actions"].forEach(h=>hr.appendChild(el("th","",h))); tb.appendChild(hr);
+    d.items.forEach(s=>{
+      const tr=el("tr");
+      tr.appendChild(el("td","", "r/"+s.name+(s.default?" (default)":"")));
+      tr.appendChild(el("td","", String(s.users)));
+      tr.appendChild(el("td","", s.created_at||""));
+      const act=el("td");
+      if(s.default) act.appendChild(el("span","meta","default"));
+      else {
+        const b=el("button","mini bad","Remove");
+        b.onclick=async()=>{ if(!confirm("Remove r/"+s.name+" from the app?"))return; try{const r=await api("/api/subs/"+encodeURIComponent(s.name),{method:"DELETE"}); if(!r.ok)alert(errText(r)); loadSubsTab(); loadSubs();}catch(e){alert(e.message);} };
+        act.appendChild(b);
+      }
+      tr.appendChild(act); tb.appendChild(tr);
+    });
+    box.appendChild(tb);
+  }catch(e){ st.textContent="error: "+e.message; }
+}
+document.getElementById("subs-add").onclick=async()=>{
+  const msg=document.getElementById("subs-msg"); msg.className="msg"; msg.textContent="…";
+  try{
+    const r=await post("/api/subs/add",{name:document.getElementById("subs-new").value});
+    if(r.ok){msg.className="msg ok"; msg.textContent="attached r/"+r.name; document.getElementById("subs-new").value=""; loadSubsTab(); loadSubs();}
+    else {msg.className="msg err"; msg.textContent=errText(r);}
+  }catch(e){msg.className="msg err"; msg.textContent=e.message;}
+};
 async function loadUsers(){
   if(!ADMIN){document.getElementById("users-denied").style.display=""; document.getElementById("users-admin").style.display="none"; return;}
   document.getElementById("users-denied").style.display="none";
@@ -2271,7 +2562,7 @@ async function loadUsers(){
     document.getElementById("us-status").textContent=d.items.length+" console user(s)";
     const box=document.getElementById("us-list"); box.textContent="";
     document.getElementById("us-policy").textContent=d.policy?("Policy: "+d.policy+" · max age "+(d.max_age_days||"?")+" days"):"";
-    const tb=el("table"); const hr=el("tr"); ["user","reddit","role","active","created","last login","pw age","actions"].forEach(h=>hr.appendChild(el("th","",h))); tb.appendChild(hr);
+    const tb=el("table"); const hr=el("tr"); ["user","reddit","role","subs","active","created","last login","pw age","actions"].forEach(h=>hr.appendChild(el("th","",h))); tb.appendChild(hr);
     d.items.forEach(u=>{
       const tr=el("tr");
       tr.appendChild(el("td","",u.username));
@@ -2279,6 +2570,18 @@ async function loadUsers(){
       const roleTd=el("td"); const sel=el("select"); ["admin","mod"].forEach(r=>{const o=el("option","",r); o.value=r; if(u.role===r)o.selected=true; sel.appendChild(o);});
       sel.onchange=async()=>{const r=await post("/api/users/"+u.id+"/role",{role:sel.value}); if(!r.ok){alert(r.error||JSON.stringify(r)); loadUsers();}};
       roleTd.appendChild(sel); tr.appendChild(roleTd);
+      const subsTd=el("td");
+      if(u.role==="admin") subsTd.appendChild(el("span","meta","all subs"));
+      else (d.all_subs||[]).forEach(sub=>{
+        const lab=el("label","chk"); lab.style.marginRight="8px";
+        const cb=el("input"); cb.type="checkbox"; cb.value=sub; cb.checked=(u.subs||[]).some(x=>x.toLowerCase()===sub.toLowerCase());
+        cb.onchange=async()=>{
+          const picked=[...subsTd.querySelectorAll("input[type=checkbox]")].filter(i=>i.checked).map(i=>i.value);
+          try{const r=await post("/api/users/"+u.id+"/subs",{subs:picked}); if(!r.ok)alert(errText(r));}catch(e){alert(e.message);}
+        };
+        lab.appendChild(cb); lab.appendChild(document.createTextNode("r/"+sub)); subsTd.appendChild(lab);
+      });
+      tr.appendChild(subsTd);
       tr.appendChild(el("td","",u.active?"yes":"no"));
       tr.appendChild(el("td","",u.created_at||""));
       tr.appendChild(el("td","",u.last_login||"never"));
@@ -2433,7 +2736,7 @@ document.addEventListener("click",e=>{
   ipLoad(fid);
 },true);
 
-loadMeta().then(()=>loadMQ()); loadSync(); loadRules();
+loadSubs(); loadMeta().then(()=>loadMQ()); loadSync(); loadRules();
 setInterval(()=>{if(document.getElementById("tab-modqueue").classList.contains("on"))loadMQ(); if(document.getElementById("tab-sync").classList.contains("on"))loadSync();},30000);
 </script></body></html>"""
 

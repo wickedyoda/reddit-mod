@@ -133,6 +133,30 @@ server {
 
 Set `TRUST_PROXY=1` and `COOKIE_SECURE=1` in `.env`, then `docker compose up -d --force-recreate`.
 
+## Multiple subreddits
+
+The console can moderate more than one subreddit. `SUBREDDIT` is the **default** subreddit
+(registered automatically, used by the wiki sync).
+
+- **Subreddits page** — a dedicated **Subreddits** tab (admin only) lists every attached subreddit
+  with its assigned-user count, and takes a new one (e.g. `CentralLouisiana`):
+  `GET /api/subs/all`, `POST /api/subs/add {name}`, `DELETE /api/subs/<name>`. Attaching verifies
+  via `/api/v1/me` + `/r/<name>/about/moderators` that the console's Reddit account is a
+  moderator of that subreddit, and refuses with a clear message if it is not. Removing the
+  default subreddit is refused; removing a subreddit drops its user assignments.
+- **Who may moderate what** — admins can moderate **every** subreddit in the app; a `mod` only
+  the subreddits ticked on their user row (`POST /api/users/<id>/subs {subs:[…]}`, shown on the
+  Users tab, `GET /api/users` returns `subs` + `all_subs`). A user with no subreddit assigned gets
+  403 `no subreddits assigned to your account — ask an admin` on API calls and a plain 403 page
+  otherwise.
+- **Switching** — a drop-down at the top of the page lists the subreddits you may moderate
+  (`GET /api/subs` → `{current, items}`); choosing one calls `POST /api/sub {sub}` and reloads.
+  The choice lives in the session and every moderation call, mod queue, modmail, mod log, rules,
+  subreddit info and user action uses the selected subreddit (`moderate()`, `modqueue()`,
+  `modmail_*`, `rules_*`, `sub_mod_perms`, `user_action`, …).
+- `Sync mod perms` on the Users tab only touches console users assigned to the **currently
+  selected** subreddit; admins are never auto-disabled.
+
 ## Logs
 
 Everything goes to **two places at once**: `docker logs -f reddit-mod` (stdout) and
