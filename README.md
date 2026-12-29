@@ -138,8 +138,11 @@ Set `TRUST_PROXY=1` and `COOKIE_SECURE=1` in `.env`, then `docker compose up -d 
 The console can moderate more than one subreddit. `SUBREDDIT` is the **default** subreddit
 (registered automatically, used by the wiki sync).
 
-- **Subreddits in this app** — admins add/remove subreddits on the **Users** tab
-  (`GET /api/subs/all`, `POST /api/subs/add {name}`, `DELETE /api/subs/<name>`). Removing the
+- **Subreddits page** — a dedicated **Subreddits** tab (admin only) lists every attached subreddit
+  with its assigned-user count, and takes a new one (e.g. `CentralLouisiana`):
+  `GET /api/subs/all`, `POST /api/subs/add {name}`, `DELETE /api/subs/<name>`. Attaching verifies
+  via `/api/v1/me` + `/r/<name>/about/moderators` that the console's Reddit account is a
+  moderator of that subreddit, and refuses with a clear message if it is not. Removing the
   default subreddit is refused; removing a subreddit drops its user assignments.
 - **Who may moderate what** — admins can moderate **every** subreddit in the app; a `mod` only
   the subreddits ticked on their user row (`POST /api/users/<id>/subs {subs:[…]}`, shown on the

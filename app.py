@@ -368,6 +368,24 @@ def current_user():
     return None
 
 
+REDDIT_ME = ""
+
+
+def reddit_me() -> str:
+    """The Reddit account the console is authenticated as (cached, used for mod checks)."""
+    global REDDIT_ME
+    if REDDIT_ME:
+        return REDDIT_ME
+    try:
+        st, j = rget("/api/v1/me?raw_json=1")
+    except Exception as exc:  # noqa: BLE001 — token/network problems must not 502 the route
+        log(f"[reddit] /api/v1/me failed: {type(exc).__name__}", "warning")
+        return REDDIT_ME
+    if st == 200 and isinstance(j, dict) and j.get("name"):
+        REDDIT_ME = str(j["name"])
+    return REDDIT_ME
+
+
 def all_subs() -> list:
     """Every subreddit registered in the console."""
     conn = db()
@@ -1741,6 +1759,19 @@ def api_subs_add():
         name = name[2:]
     if not SUB_NAME_RE.match(name):
         return jsonify({"ok": False, "error": "subreddit name must be 2-21 characters of letters, digits or _"}), 400
+    # the console can only moderate a subreddit its Reddit account is a moderator of
+    me = reddit_me()
+    if not me:
+        return jsonify({"ok": False, "error": "could not determine the console's Reddit account (/api/v1/me failed)"}), 502
+    try:
+        st, mods = rget(f"/r/{name}/about/moderators?raw_json=1")
+    except Exception:  # noqa: BLE001
+        return jsonify({"ok": False, "error": f"could not read r/{name}'s moderator list right now — try again"}), 502
+    if st != 200:
+        return jsonify({"ok": False, "error": f"could not read r/{name} (HTTP {st}) — check the subreddit name"}), 400
+    mod_names = {(m.get("name") or "").lower() for m in ((mods.get("data") or {}).get("children") or [])}
+    if me.lower() not in mod_names:
+        return jsonify({"ok": False, "error": f"u/{me} is not a moderator of r/{name} — add it to that subreddit's mod list, then attach it here"}), 400
     conn = db()
     try:
         conn.execute("INSERT INTO subreddits (name, created_at) VALUES (?,?)", (name, _now_iso()))
@@ -2097,6 +2128,7 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
   <button data-tab="modmail">Modmail</button>
   <button data-tab="modlog">Mod log</button>
   <button data-tab="users" id="nav-users">Users</button>
+  <button data-tab="subs" id="nav-subs">Subreddits</button>
   <button data-tab="sync">Wiki sync</button>
   <button data-tab="sub">Subreddit</button>
 </nav>
@@ -2157,16 +2189,20 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
     <div class="meta">If a <b>reddit name</b> is given, the role is copied from r/glinet's moderator list (permission <code>all</code> or <code>config</code> → admin, otherwise mod) and the user must be a moderator of r/glinet. "Sync mod perms" re-reads the mod list: role updates follow their current permissions, and a console user who is no longer a mod gets disabled.</div>
   </div>
   <div class="card" id="users-denied" style="display:none"><div class="meta">Admin only — ask an admin for an account or a role change.</div></div>
-  <div class="card" id="subs-admin" style="display:none">
-    <h3>Subreddits in this app</h3>
+
+</section>
+<section id="tab-subs">
+  <div class="card" id="subs-admin-card">
+    <div class="row"><div class="meta" id="subs-status">loading…</div></div>
     <div class="formrow">
-      <input id="subs-new" placeholder="subreddit name, e.g. glinet" autocomplete="off">
-      <button class="primary" id="subs-add">Add subreddit</button>
+      <input id="subs-new" placeholder="subreddit name, e.g. CentralLouisiana" autocomplete="off">
+      <button class="primary" id="subs-add">Attach subreddit</button>
       <span class="msg" id="subs-msg"></span>
     </div>
     <div id="subs-list"></div>
-    <div class="meta">Admins can moderate every subreddit in this app. A mod only sees the subreddits ticked on their user row. The default subreddit keeps the wiki sync.</div>
+    <div class="meta">Attaching checks that the console's Reddit account is a moderator of that subreddit. Admins can moderate every attached subreddit; a mod only the subreddits ticked on their user row (Users tab). The default subreddit keeps the wiki sync.</div>
   </div>
+  <div class="card" id="subs-denied" style="display:none"><div class="meta">Admin only — ask an admin to attach a subreddit.</div></div>
 </section>
 <section id="tab-sync">
   <div class="card">
@@ -2222,7 +2258,7 @@ document.querySelectorAll("nav button").forEach(b=>b.onclick=()=>{
   document.querySelectorAll("nav button").forEach(x=>x.classList.remove("on"));
   document.querySelectorAll("main section").forEach(x=>x.classList.remove("on"));
   b.classList.add("on"); document.getElementById("tab-"+b.dataset.tab).classList.add("on");
-  if(b.dataset.tab==="modmail") loadMM(); if(b.dataset.tab==="modlog") loadML(); if(b.dataset.tab==="users") loadUsers(); if(b.dataset.tab==="sub"){loadSub(); loadRules();}
+  if(b.dataset.tab==="modmail") loadMM(); if(b.dataset.tab==="modlog") loadML(); if(b.dataset.tab==="users") loadUsers(); if(b.dataset.tab==="subs") loadSubsTab(); if(b.dataset.tab==="sub"){loadSub(); loadRules();}
 });
 async function api(p,o){const r=await fetch(p,Object.assign({headers:{"Content-Type":"application/json"}},o||{})); let j={}; try{j=await r.json();}catch(e){} if(r.status===401){location.href="/login";return {ok:false};} if(!r.ok) throw new Error(j.error||("HTTP "+r.status)); return j;}
 async function post(p,b){return api(p,{method:"POST",body:JSON.stringify(b||{})});}
@@ -2480,37 +2516,45 @@ async function loadSubs(){
     sel.onchange=async()=>{ try{const r=await post("/api/sub",{sub:sel.value}); if(!r.ok){alert(errText(r)); return;} location.reload();}catch(e){alert(e.message);} };
   }catch(e){}
 }
-async function loadSubsAdmin(){
-  const box=document.getElementById("subs-list"); if(!box) return;
+async function loadSubsTab(){
+  const card=document.getElementById("subs-admin-card"), denied=document.getElementById("subs-denied");
+  if(!ADMIN){ card.style.display="none"; denied.style.display=""; return; }
+  card.style.display=""; denied.style.display="none";
+  const box=document.getElementById("subs-list"), st=document.getElementById("subs-status");
   try{
     const d=await api("/api/subs/all");
-    if(!d.ok) return;
+    if(!d.ok){ st.textContent="error: "+errText(d); return; }
+    st.textContent=d.items.length+" subreddit(s) attached";
     box.textContent="";
+    const tb=el("table"); const hr=el("tr"); ["subreddit","users assigned","added","actions"].forEach(h=>hr.appendChild(el("th","",h))); tb.appendChild(hr);
     d.items.forEach(s=>{
-      const row=el("div","row");
-      row.appendChild(el("span","", "r/"+s.name+(s.default?" (default)":"")));
-      row.appendChild(el("span","meta", s.users+" user(s) assigned"));
-      if(!s.default){
+      const tr=el("tr");
+      tr.appendChild(el("td","", "r/"+s.name+(s.default?" (default)":"")));
+      tr.appendChild(el("td","", String(s.users)));
+      tr.appendChild(el("td","", s.created_at||""));
+      const act=el("td");
+      if(s.default) act.appendChild(el("span","meta","default"));
+      else {
         const b=el("button","mini bad","Remove");
-        b.onclick=async()=>{ if(!confirm("Remove r/"+s.name+" from the app?"))return; try{const r=await api("/api/subs/"+encodeURIComponent(s.name),{method:"DELETE"}); if(!r.ok)alert(errText(r)); loadSubsAdmin(); loadUsers(); loadSubs();}catch(e){alert(e.message);} };
-        row.appendChild(b);
+        b.onclick=async()=>{ if(!confirm("Remove r/"+s.name+" from the app?"))return; try{const r=await api("/api/subs/"+encodeURIComponent(s.name),{method:"DELETE"}); if(!r.ok)alert(errText(r)); loadSubsTab(); loadSubs();}catch(e){alert(e.message);} };
+        act.appendChild(b);
       }
-      box.appendChild(row);
+      tr.appendChild(act); tb.appendChild(tr);
     });
-    document.getElementById("subs-admin").style.display="";
-  }catch(e){}
+    box.appendChild(tb);
+  }catch(e){ st.textContent="error: "+e.message; }
 }
 document.getElementById("subs-add").onclick=async()=>{
   const msg=document.getElementById("subs-msg"); msg.className="msg"; msg.textContent="…";
   try{
     const r=await post("/api/subs/add",{name:document.getElementById("subs-new").value});
-    if(r.ok){msg.className="msg ok"; msg.textContent="added r/"+r.name; document.getElementById("subs-new").value=""; loadSubsAdmin(); loadUsers(); loadSubs();}
+    if(r.ok){msg.className="msg ok"; msg.textContent="attached r/"+r.name; document.getElementById("subs-new").value=""; loadSubsTab(); loadSubs();}
     else {msg.className="msg err"; msg.textContent=errText(r);}
   }catch(e){msg.className="msg err"; msg.textContent=e.message;}
 };
 async function loadUsers(){
   if(!ADMIN){document.getElementById("users-denied").style.display=""; document.getElementById("users-admin").style.display="none"; return;}
-  document.getElementById("users-denied").style.display="none"; loadSubsAdmin();
+  document.getElementById("users-denied").style.display="none";
   try{
     const d=await api("/api/users");
     document.getElementById("us-status").textContent=d.items.length+" console user(s)";
