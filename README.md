@@ -81,7 +81,14 @@ optional `reason_id` / `mod_note`) · `GET /api/removalreasons` · `GET|POST /ap
 `POST /api/useraction` (`ban|unban|mute|unmute|approve_user`) · `GET /api/modmail` ·
 `GET /api/modmail/<id>` · `POST /api/modmail/<id>/reply` · `GET /api/subinfo` ·
 `POST /api/moderatorinvite` · `POST /api/moderatorremove` ·
-`GET|POST /api/users`, `POST /api/users/<id>/{password,role,active}`, `DELETE /api/users/<id>`
+`GET|POST /api/users`, `POST /api/users/<id>/{password,role,active,require-pw-change}`, `DELETE /api/users/<id>`
+
+**Require password change at next login** — the add-user form has a checkbox, and every row in
+the Users table has a **Require / Clear pw change** button (`POST /api/users/<id>/require-pw-change`
+`{value: true|false}`). A flagged user is treated like an expired password: every page redirects to
+`/account?forced=…` and every `/api/*` call answers 403 `an admin requires a new password` until
+they set a new one (which clears the flag). `POST /api/users/<id>/password` also accepts
+`must_change: true` to reset a password and force a change in one step.
 (admin only).
 
 ## Licence

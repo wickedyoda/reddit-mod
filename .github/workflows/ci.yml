@@ -216,6 +216,22 @@ jobs:
           echo "GET /api/modqueue (dummy creds) -> $mq"
           test "$mq" != "500"
           python3 -c "import json;d=json.load(open('/tmp/smoke/mq.json'));assert 'ok' in d, d;print('modqueue json ok-field:',d['ok'],'error:',str(d.get('error'))[:60])"
+          # admin user manager: create a user that must change the password at next login
+          curl -fsS -b /tmp/smoke/ck -H 'Content-Type: application/json' \
+            -d '{"username":"smokeuser","password":"SmokeUser123!","role":"mod","must_change":true}' \
+            -o /tmp/smoke/add.json http://127.0.0.1:18099/api/users
+          python3 -c "import json;d=json.load(open('/tmp/smoke/add.json'));assert d.get('ok'),d;print('add user ok')"
+          code=$(curl -s -o /dev/null -w '%{http_code}' -c /tmp/smoke/ck2 \
+            --data-urlencode 'username=smokeuser' --data-urlencode 'password=SmokeUser123!' \
+            http://127.0.0.1:18099/login)
+          echo "must-change user login -> $code"
+          test "$code" = "302"
+          loc=$(curl -s -o /dev/null -w '%{redirect_url}' -b /tmp/smoke/ck2 http://127.0.0.1:18099/)
+          echo "must-change user GET / -> $loc"
+          case "$loc" in *"/account?forced="*) ;; *) echo "FAIL: must-change user was not forced to /account"; exit 1;; esac
+          fc=$(curl -s -o /dev/null -w '%{http_code}' -b /tmp/smoke/ck2 http://127.0.0.1:18099/api/status)
+          echo "must-change user /api/status -> $fc"
+          test "$fc" = "403"
           un=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18099/api/status)
           echo "unauthenticated /api/status -> $un"
           test "$un" = "401"

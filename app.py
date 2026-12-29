@@ -130,6 +130,9 @@ def pw_age_days(row) -> int | None:
 
 
 def pw_expired(row) -> bool:
+    """Forced rotation: an admin flag ("change at next login") or an over-age password."""
+    if (row or {}).get("must_change_pw"):
+        return True
     age = pw_age_days(row)
     return age is None or age >= PW_MAX_AGE_DAYS
 
@@ -170,7 +173,7 @@ def set_user_password(uid: int, replacement: str):
     conn = db()
     try:
         conn.execute(
-            "UPDATE users SET password_hash=?, password_history=?, pw_set_at=? WHERE id=?",
+            "UPDATE users SET password_hash=?, password_history=?, pw_set_at=?, must_change_pw=0 WHERE id=?",
             (generate_password_hash(replacement), json.dumps(hist), _now_iso(), uid),
         )
         conn.commit()
@@ -192,7 +195,8 @@ def init_db() -> None:
             last_login TEXT,
             reddit_name TEXT,
             pw_set_at TEXT,
-            password_history TEXT NOT NULL DEFAULT '[]'
+            password_history TEXT NOT NULL DEFAULT '[]',
+            must_change_pw INTEGER NOT NULL DEFAULT 0
         )"""
     )
     cols = [r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()]
@@ -202,6 +206,8 @@ def init_db() -> None:
         conn.execute("ALTER TABLE users ADD COLUMN pw_set_at TEXT")
     if "password_history" not in cols:
         conn.execute("ALTER TABLE users ADD COLUMN password_history TEXT NOT NULL DEFAULT '[]'")
+    if "must_change_pw" not in cols:
+        conn.execute("ALTER TABLE users ADD COLUMN must_change_pw INTEGER NOT NULL DEFAULT 0")
     # Start the rotation clock for accounts that predate this column: the day the
     # account was created counts as the password's last change.
     conn.execute(
@@ -250,23 +256,23 @@ def user_row(username: str | None = None, uid: int | None = None, with_secret: b
         if with_secret:
             if uid is not None:
                 r = conn.execute(
-                    "SELECT id,username,role,active,created_at,last_login,reddit_name,pw_set_at,password_hash,password_history FROM users WHERE id=?",
+                    "SELECT id,username,role,active,created_at,last_login,reddit_name,pw_set_at,must_change_pw,password_hash,password_history FROM users WHERE id=?",
                     (uid,),
                 ).fetchone()
             else:
                 r = conn.execute(
-                    "SELECT id,username,role,active,created_at,last_login,reddit_name,pw_set_at,password_hash,password_history FROM users WHERE username=?",
+                    "SELECT id,username,role,active,created_at,last_login,reddit_name,pw_set_at,must_change_pw,password_hash,password_history FROM users WHERE username=?",
                     (username,),
                 ).fetchone()
         else:
             if uid is not None:
                 r = conn.execute(
-                    "SELECT id,username,role,active,created_at,last_login,reddit_name,pw_set_at FROM users WHERE id=?",
+                    "SELECT id,username,role,active,created_at,last_login,reddit_name,pw_set_at,must_change_pw FROM users WHERE id=?",
                     (uid,),
                 ).fetchone()
             else:
                 r = conn.execute(
-                    "SELECT id,username,role,active,created_at,last_login,reddit_name,pw_set_at FROM users WHERE username=?",
+                    "SELECT id,username,role,active,created_at,last_login,reddit_name,pw_set_at,must_change_pw FROM users WHERE username=?",
                     (username,),
                 ).fetchone()
         return dict(r) if r else None
@@ -312,8 +318,13 @@ def login_required(admin: bool = False, allow_password_page: bool = False):
                 return jsonify({"ok": False, "error": "admin only"}), 403
             if pw_expired(u) and not allow_password_page:
                 # Forced rotation: every other route sends them to the password page.
+                why = (
+                    "an admin requires a new password — change it at /account"
+                    if u.get("must_change_pw")
+                    else f"password older than {PW_MAX_AGE_DAYS} days — change it at /account"
+                )
                 if request.path.startswith("/api/") or request.headers.get("Accept", "").startswith("application/json"):
-                    return jsonify({"ok": False, "error": f"password older than {PW_MAX_AGE_DAYS} days — change it at /account"}), 403
+                    return jsonify({"ok": False, "error": why}), 403
                 if request.path not in ("/account", "/logout"):
                     return redirect(f"/account?forced={pw_days_left(u)}")
             g.user = u
@@ -1467,7 +1478,7 @@ button:hover{background:#5a4bc4}
 <div class="wrap"><form class="card" method="post" action="/account">
 <h2>Change your password</h2>
 <div class="meta">Signed in as <b>{{ user }}</b> ({{ role }}).</div>
-{% if forced %}<div class="forced">Your password is {{ age }} days old — it must be changed every {{ maxage }} days. Set a new one to keep using the console.</div>{% else %}<div class="meta">Last changed {{ age }} day(s) ago · {{ left }} day(s) until the next forced change.</div>{% endif %}
+{% if forced %}<div class="forced">{% if must_change %}An administrator requires you to set a new password before you can continue.{% else %}Your password is {{ age }} days old — it must be changed every {{ maxage }} days. Set a new one to keep using the console.{% endif %}</div>{% else %}<div class="meta">Last changed {{ age }} day(s) ago · {{ left }} day(s) until the next forced change.</div>{% endif %}
 <label for="cur">Current password</label><input id="cur" name="current" type="password" autocomplete="current-password" required>
 <label for="new">New password</label><input id="new" name="new" type="password" autocomplete="new-password" required>
 <label for="cfm">Repeat new password</label><input id="cfm" name="confirm" type="password" autocomplete="new-password" required>
@@ -1483,6 +1494,7 @@ button:hover{background:#5a4bc4}
 def account_page():
     row = user_row(uid=g.user["id"], with_secret=True) or g.user
     forced = request.args.get("forced") is not None or bool(request.args.get("forced") == "")
+    must_change = bool(row.get("must_change_pw"))
     age = pw_age_days(row)
     message = ""
     err = False
@@ -1507,6 +1519,7 @@ def account_page():
                     user=g.user["username"],
                     role=g.user["role"],
                     forced=False,
+                    must_change=False,
                     age=0,
                     left=PW_MAX_AGE_DAYS,
                     maxage=PW_MAX_AGE_DAYS,
@@ -1520,6 +1533,7 @@ def account_page():
         user=g.user["username"],
         role=g.user["role"],
         forced=forced,
+        must_change=must_change,
         age=age if age is not None else "?",
         left=pw_days_left(row),
         maxage=PW_MAX_AGE_DAYS,
@@ -1551,7 +1565,7 @@ def api_change_password():
 def api_users():
     conn = db()
     rows = conn.execute(
-        "SELECT id,username,role,active,created_at,last_login,reddit_name,pw_set_at FROM users ORDER BY id"
+        "SELECT id,username,role,active,created_at,last_login,reddit_name,pw_set_at,must_change_pw FROM users ORDER BY id"
     ).fetchall()
     conn.close()
     items = []
@@ -1571,6 +1585,7 @@ def api_users_add():
     credential = str(body.get("password", ""))
     role = str(body.get("role", "mod"))
     reddit_name = str(body.get("reddit_name", "")).strip().lstrip("u/")
+    must_change = 1 if body.get("must_change") else 0
     problems = pw_problems(credential)
     if not username or len(username) < 2 or problems:
         why = ("username (>=2) and " if not username or len(username) < 2 else "") + (
@@ -1588,8 +1603,8 @@ def api_users_add():
     conn = db()
     try:
         conn.execute(
-            "INSERT INTO users (username,password_hash,role,active,created_at,reddit_name,pw_set_at) VALUES (?,?,?,?,?,?,1)",
-            (username, generate_password_hash(credential), role, _now_iso(), reddit_name or None, _now_iso()),
+            "INSERT INTO users (username,password_hash,role,active,created_at,reddit_name,pw_set_at,must_change_pw) VALUES (?,?,?,?,?,?,?,?)",
+            (username, generate_password_hash(credential), role, 1, _now_iso(), reddit_name or None, _now_iso(), must_change),
         )
         conn.commit()
     except sqlite3.IntegrityError:
@@ -1641,8 +1656,29 @@ def api_users_pw(uid):
     if not ok:
         code = 404 if why == "user not found" else 400
         return jsonify({"ok": False, "error": why}), code
+    if body.get("must_change"):
+        conn = db()
+        conn.execute("UPDATE users SET must_change_pw=1 WHERE id=?", (uid,))
+        conn.commit()
+        conn.close()
     log_action("console:set_password", str(uid), True)
-    return jsonify({"ok": True, "policy": pw_policy_text()})
+    return jsonify({"ok": True, "policy": pw_policy_text(), "must_change_pw": bool(body.get("must_change"))})
+
+
+@app.post("/api/users/<int:uid>/require-pw-change")
+@login_required(admin=True)
+def api_users_require_pw_change(uid):
+    """Flag (or clear) 'must change password at next login' for a console user."""
+    body = request.get_json(silent=True) or {}
+    value = 1 if body.get("value", True) else 0
+    conn = db()
+    r = conn.execute("UPDATE users SET must_change_pw=? WHERE id=?", (value, uid))
+    conn.commit()
+    conn.close()
+    if not r.rowcount:
+        return jsonify({"ok": False, "error": "not found"}), 404
+    log_action("console:require_pw_change", f"{uid}:{value}", True)
+    return jsonify({"ok": True, "must_change_pw": bool(value)})
 
 
 @app.post("/api/users/<int:uid>/role")
@@ -1758,6 +1794,8 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
 .msg{font-size:12px;margin-top:6px;min-height:14px}
 .msg.ok{color:#7fe0a8}.msg.err{color:#ff8a9b}
 .formrow{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}
+.chk{display:flex;align-items:center;gap:6px;font-size:12px;opacity:.85;white-space:nowrap}
+.chk input{width:auto;min-width:0;flex:0 0 auto}
 .meta,.body,pre,td,th{overflow-wrap:anywhere;word-break:break-word}
 .row>div{min-width:0}
 @media (max-width: 760px){
@@ -1850,6 +1888,7 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
       <input id="nu-pw" placeholder="password: __PWMIN__+ chars, 1 capital, 1 letter, 1 symbol" type="password" autocomplete="new-password">
       <input id="nu-reddit" placeholder="reddit name (copies mod perms)" autocomplete="off">
       <select id="nu-role" title="used only when no reddit name is given"><option value="mod">mod</option><option value="admin">admin</option></select>
+      <label class="chk" title="the user must set a new password before they can use the console"><input type="checkbox" id="nu-must"> require password change at next login</label>
       <button class="primary" id="nu-add">Add user</button>
       <button class="mini" id="us-sync">Sync mod perms</button>
       <span class="msg" id="nu-msg"></span>
@@ -2156,12 +2195,13 @@ async function loadUsers(){
       tr.appendChild(el("td","",u.active?"yes":"no"));
       tr.appendChild(el("td","",u.created_at||""));
       tr.appendChild(el("td","",u.last_login||"never"));
-      const pwTd=el("td","",u.pw_age_days==null?"?":u.pw_age_days+" d"); if(u.pw_expired)pwTd.className="tag r"; tr.appendChild(pwTd);
+      const pwTd=el("td","",(u.pw_age_days==null?"?":u.pw_age_days+" d")+(u.must_change_pw?" · must change":"")); if(u.pw_expired)pwTd.className="tag r"; tr.appendChild(pwTd);
       const act=el("td");
       const b1=el("button","mini",u.active?"Disable":"Enable"); b1.onclick=async()=>{const r=await post("/api/users/"+u.id+"/active",{active:!u.active}); if(!r.ok)alert(r.error||JSON.stringify(r)); loadUsers();};
       const b2=el("button","mini","Reset pw"); b2.onclick=async()=>{const pw=prompt("__PWPOLICY__",""); if(pw===null)return; const r=await post("/api/users/"+u.id+"/password",{password:pw}); if(!r.ok)alert(r.error||JSON.stringify(r)); else alert("password set ("+(r.policy||"")+")");};
       const b3=el("button","mini","Delete"); b3.onclick=async()=>{if(!confirm("Delete user "+u.username+"?"))return; const r=await api("/api/users/"+u.id,{method:"DELETE"}); if(!r.ok)alert(r.error||JSON.stringify(r)); loadUsers();};
-      act.appendChild(b1); act.appendChild(b2); act.appendChild(b3); tr.appendChild(act);
+      const b4=el("button","mini",u.must_change_pw?"Clear pw change":"Require pw change"); b4.title="require a new password at the user's next login"; b4.onclick=async()=>{const r=await post("/api/users/"+u.id+"/require-pw-change",{value:!u.must_change_pw}); if(!r.ok)alert(r.error||JSON.stringify(r)); loadUsers();};
+      act.appendChild(b1); act.appendChild(b2); act.appendChild(b4); act.appendChild(b3); tr.appendChild(act);
       tb.appendChild(tr);
     });
     box.appendChild(tb);
@@ -2169,8 +2209,8 @@ async function loadUsers(){
 }
 document.getElementById("nu-add").onclick=async()=>{
   const msg=document.getElementById("nu-msg"); msg.className="msg"; msg.textContent="…";
-  try{const r=await post("/api/users",{username:document.getElementById("nu-name").value,password:document.getElementById("nu-pw").value,reddit_name:document.getElementById("nu-reddit").value,role:document.getElementById("nu-role").value});
-    if(r.ok){msg.className="msg ok"; msg.textContent="added"+(r.role?" as "+r.role:"")+(r.perms&&r.perms.length?" (perms: "+r.perms.join(",")+")":""); document.getElementById("nu-name").value=""; document.getElementById("nu-pw").value=""; document.getElementById("nu-reddit").value=""; loadUsers();}
+  try{const r=await post("/api/users",{username:document.getElementById("nu-name").value,password:document.getElementById("nu-pw").value,reddit_name:document.getElementById("nu-reddit").value,role:document.getElementById("nu-role").value,must_change:document.getElementById("nu-must").checked});
+    if(r.ok){msg.className="msg ok"; msg.textContent="added"+(r.role?" as "+r.role:"")+(r.perms&&r.perms.length?" (perms: "+r.perms.join(",")+")":"")+(document.getElementById("nu-must").checked?" — must change password at next login":""); document.getElementById("nu-name").value=""; document.getElementById("nu-pw").value=""; document.getElementById("nu-reddit").value=""; document.getElementById("nu-must").checked=false; loadUsers();}
     else {msg.className="msg err"; msg.textContent=r.error||"failed";}}catch(e){msg.className="msg err"; msg.textContent=e.message;}
 };
 document.getElementById("us-sync").onclick=async()=>{
