@@ -1,4 +1,8 @@
-# reddit-mod — r/glinet mod console
+<p align="center">
+  <img src="static/logo.png" alt="r/glinet mod console logo" width="160" height="160">
+</p>
+
+<h1 align="center">reddit-mod — r/glinet mod console</h1>
 
 Self-hosted moderation console and wiki-sync bot for **r/glinet**, running as a
 Docker container on docker2: `http://10.0.86.12:8088` (LAN) and
@@ -115,8 +119,8 @@ server {
 | `PROXY_HOPS` | `1` | number of proxies in front (1 = one nginx) |
 | `COOKIE_SECURE` | `0` | `1` → session cookie `Secure` flag (set when nginx terminates HTTPS) |
 | `COOKIE_SAMESITE` | `Lax` | session cookie SameSite (Lax / Strict / None) |
-| `SESSION_HOURS` | `12` | console login session lifetime (absolute cap) |
-| `IDLE_TIMEOUT` | `3600` | idle logout: sessions expire after this many seconds without a request (1 hour) |
+| `SESSION_HOURS` | `720` | console login session lifetime (absolute cap, 30 days) |
+| `IDLE_TIMEOUT` | `432000` | idle logout: sessions expire after this many seconds without a request (5 days) |
 
 Set `TRUST_PROXY=1` and `COOKIE_SECURE=1` in `.env`, then `docker compose up -d --force-recreate`.
 
