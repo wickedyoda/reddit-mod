@@ -409,6 +409,14 @@ def user_sub_list(uid: int, role: str) -> list:
     return [x for x in subs if x.lower() in mine]
 
 
+def pick_known_subs(want) -> list:
+    """Intersect a requested subreddit list with the subreddits attached to this app."""
+    if not isinstance(want, list):
+        return []
+    known = {x.lower(): x for x in all_subs()}
+    return [known[str(x).strip().lower()] for x in want if str(x).strip().lower() in known]
+
+
 def current_sub() -> str | None:
     """The subreddit this request acts on: session choice validated against the user's
     allowed list, falling back to the default SUBREDDIT (when allowed) or the first allowed."""
@@ -1807,12 +1815,10 @@ def api_users():
     rows = conn.execute(
         "SELECT id,username,role,active,created_at,last_login,reddit_name,pw_set_at,must_change_pw FROM users ORDER BY id"
     ).fetchall()
-    conn.close()
-    conn2 = db()
     assigned: dict = {}
-    for r in conn2.execute("SELECT user_id, subreddit FROM user_subs").fetchall():
+    for r in conn.execute("SELECT user_id, subreddit FROM user_subs").fetchall():
         assigned.setdefault(r["user_id"], []).append(r["subreddit"])
-    conn2.close()
+    conn.close()
     items = []
     for r in rows:
         d = dict(r)
@@ -1839,11 +1845,8 @@ def api_users_add():
     role = str(body.get("role", "mod"))
     reddit_name = str(body.get("reddit_name", "")).strip().lstrip("u/")
     must_change = 1 if body.get("must_change") else 0
-    want_subs = body.get("subs")
-    known = {x.lower(): x for x in all_subs()}
-    if isinstance(want_subs, list) and want_subs:
-        subs_to_give = [known[str(x).strip().lower()] for x in want_subs if str(x).strip().lower() in known]
-    else:
+    subs_to_give = pick_known_subs(body.get("subs"))
+    if not subs_to_give:
         cur = current_sub()
         subs_to_give = [cur] if cur else []
     problems = pw_problems(credential)
@@ -1862,11 +1865,11 @@ def api_users_add():
         return jsonify({"ok": False, "error": "role must be admin or mod"}), 400
     conn = db()
     try:
-        conn.execute(
+        cur = conn.execute(
             "INSERT INTO users (username,password_hash,role,active,created_at,reddit_name,pw_set_at,must_change_pw) VALUES (?,?,?,?,?,?,?,?)",
             (username, generate_password_hash(credential), role, 1, _now_iso(), reddit_name or None, _now_iso(), must_change),
         )
-        new_id = conn.execute("SELECT id FROM users WHERE username=?", (username,)).fetchone()["id"]
+        new_id = cur.lastrowid
         for sub_name in subs_to_give:
             conn.execute("INSERT OR IGNORE INTO user_subs (user_id, subreddit) VALUES (?,?)", (new_id, sub_name))
         conn.commit()
@@ -1956,8 +1959,7 @@ def api_users_subs(uid):
     want = body.get("subs")
     if not isinstance(want, list):
         return jsonify({"ok": False, "error": "subs must be a list"}), 400
-    known = {x.lower(): x for x in all_subs()}
-    chosen = [known[str(x).strip().lower()] for x in want if str(x).strip().lower() in known]
+    chosen = pick_known_subs(want)
     conn = db()
     if not conn.execute("SELECT 1 FROM users WHERE id=?", (uid,)).fetchone():
         conn.close()
