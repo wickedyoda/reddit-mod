@@ -672,6 +672,10 @@ def moderate(thing_id: str, action: str, reason_id: str = "", mod_note: str = ""
                 msg = res.get("error")
         if not msg and errors:
             msg = json.dumps(errors)[:300]
+        if st == 403 and action == "approve":
+            msg = (msg + " " if msg else "") + "(HTTP 403 — Reddit refused the approve; very old/archived items cannot be approved)"
+        elif msg:
+            msg = f"{msg} (HTTP {st})"
         out["error"] = msg or f"Reddit returned HTTP {st}"
     return out
 
