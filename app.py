@@ -44,8 +44,8 @@ TRUST_PROXY = os.environ.get("TRUST_PROXY", "0").lower() in _TRUTHY
 PROXY_HOPS = max(1, int(os.environ.get("PROXY_HOPS", "1") or 1))
 COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "0").lower() in _TRUTHY
 COOKIE_SAMESITE = os.environ.get("COOKIE_SAMESITE", "Lax") or "Lax"
-SESSION_HOURS = max(1, int(os.environ.get("SESSION_HOURS", "12") or 12))
-IDLE_TIMEOUT = max(60, int(os.environ.get("IDLE_TIMEOUT", "3600") or 3600))
+SESSION_HOURS = max(1, int(os.environ.get("SESSION_HOURS", "720") or 720))  # absolute cap: 30 days
+IDLE_TIMEOUT = max(60, int(os.environ.get("IDLE_TIMEOUT", "432000") or 432000))  # idle logout: 5 days
 # Password policy: minimum length, required character classes, forced rotation age,
 # and how many previously used passwords may not be reused.)
 PW_MIN_LENGTH = int(os.environ.get("PW_MIN_LENGTH", "7") or 7)
@@ -909,10 +909,14 @@ button:hover{background:#5a4bc4}
 
 def _idle_label() -> str:
     secs = IDLE_TIMEOUT
+    if secs % 86400 == 0:
+        d = secs // 86400
+        return f"{d} day" + ("" if d == 1 else "s")
     if secs % 3600 == 0:
         h = secs // 3600
         return f"{h} hour" + ("" if h == 1 else "s")
-    return f"{max(1, secs // 60)} minutes"
+    m = max(1, secs // 60)
+    return f"{m} minute" + ("" if m == 1 else "s")
 
 
 # --------------------------------------------------------------------------- routes: brand assets
