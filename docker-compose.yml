@@ -4,6 +4,8 @@ services:
     image: reddit-mod:local
     container_name: reddit-mod
     restart: unless-stopped
+    mem_limit: 128m
+    memswap_limit: 128m   # keep it low: the app idles ~35 MiB
     ports:
       - "${CONSOLE_BIND_LAN:-10.0.86.12}:8088:8080"
       - "${CONSOLE_BIND_TAILNET:-100.117.162.55}:8088:8080"   # tailnet for Uptime Kuma
