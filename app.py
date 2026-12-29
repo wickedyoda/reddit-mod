@@ -923,13 +923,46 @@ def user_action(action: str, username: str, reason: str = "", note: str = "", du
     return {"ok": ok, "status": st, "errors": errors, "result": res if not ok else None}
 
 
+def conv_subreddit(conv: dict) -> str:
+    """The subreddit a modmail conversation belongs to (the API's owner.displayName)."""
+    owner = (conv or {}).get("owner") or {}
+    return str(owner.get("displayName") or "") if isinstance(owner, dict) else ""
+
+
+def modmail_other_sub_error(their: str) -> dict:
+    return {
+        "ok": False,
+        "error": f"that modmail belongs to r/{their} — switch the console to r/{their} to open it",
+        "subreddit": their,
+    }
+
+
+def conv_guard(cid: str) -> dict | None:
+    """Refuse a conversation that belongs to a subreddit other than the selected one.
+    Returns an error dict, or None when the conversation is ours."""
+    st, j = rget(f"/api/mod/conversations/{cid}")
+    if st != 200:
+        return {"ok": False, "status": st, "error": str(j)[:300]}
+    their = conv_subreddit(j.get("conversation") or {})
+    cur = current_sub()
+    if their and cur and their.lower() != cur.lower():
+        return modmail_other_sub_error(their)
+    return None
+
+
 def modmail_list(limit: int = 25) -> dict:
     st, j = rget(f"/api/mod/conversations?limit={limit}&sort=recent")
     if st != 200:
         return {"ok": False, "status": st, "error": str(j)[:300]}
     convs = j.get("conversations") or {}
+    cur = (current_sub() or "").lower()
     out = []
+    skipped = 0
     for cid, c in convs.items():
+        owner = conv_subreddit(c)
+        if not owner or (cur and owner.lower() != cur):
+            skipped += 1
+            continue
         part = c.get("participant") or {}
         authors = c.get("authors") or []
         names = []
@@ -942,6 +975,7 @@ def modmail_list(limit: int = 25) -> dict:
             {
                 "id": cid,
                 "subject": c.get("subject") or "",
+                "subreddit": owner,
                 "authors": ", ".join(n for n in names if n),
                 "author": (part.get("name") if isinstance(part, dict) else str(part or "")) or (names[0] if names else ""),
                 "participant": part.get("name") if isinstance(part, dict) else str(part or ""),
@@ -955,7 +989,9 @@ def modmail_list(limit: int = 25) -> dict:
             }
         )
     out.sort(key=lambda x: x.get("lastUpdated") or 0, reverse=True)
-    return {"ok": True, "items": out}
+    if skipped:
+        log(f"[modmail] hid {skipped} conversation(s) that belong to other subreddits (showing r/{current_sub()})", "debug")
+    return {"ok": True, "items": out, "subreddit": current_sub(), "hidden_other_subs": skipped}
 
 
 def modmail_thread(cid: str) -> dict:
@@ -963,6 +999,10 @@ def modmail_thread(cid: str) -> dict:
     if st != 200:
         return {"ok": False, "status": st, "error": str(j)[:300]}
     conv = j.get("conversation") or {}
+    their = conv_subreddit(conv)
+    cur = current_sub()
+    if their and cur and their.lower() != cur.lower():
+        return modmail_other_sub_error(their)
     msgs = []
     for m in (j.get("messages") or {}).values():
         a = m.get("author") or {}
@@ -988,6 +1028,7 @@ def modmail_thread(cid: str) -> dict:
             "state": conv.get("state") or "new",
             "isHighlighted": as_bool(conv.get("isHighlighted")),
             "numMessages": int(conv.get("numMessages") or 0),
+            "subreddit": their,
             "author": (
                 (conv.get("participant") or {}).get("name")
                 if isinstance(conv.get("participant"), dict)
@@ -1002,6 +1043,9 @@ def modmail_reply(cid: str, body: str, internal: bool = False, author_hidden: bo
     body = (body or "").strip()
     if not body:
         return {"ok": False, "error": "empty body"}
+    wrong = conv_guard(cid)
+    if wrong:
+        return wrong
     form = {
         "body": body,
         "isAuthorHidden": "true" if author_hidden else "false",
@@ -1021,6 +1065,9 @@ MODMAIL_ACTIONS = ("archive", "unarchive", "highlight", "unhighlight", "mute", "
 def modmail_action(cid: str, action: str, days: int = 3) -> dict:
     if action not in MODMAIL_ACTIONS:
         return {"ok": False, "error": f"unknown action {action!r}"}
+    wrong = conv_guard(cid)
+    if wrong:
+        return wrong
     if action in ("archive", "unarchive", "highlight", "mute", "unmute"):
         if action == "mute":
             d = int(days) if days in (3, 7, 28) else 3
@@ -2488,7 +2535,7 @@ function renderMMList(d){
     const h=el("h3","",(c.subject||"(no subject)")+(c.isInternal?" [mod]" + (c.highlighted?" ★":""):""));
     card.appendChild(h);
     const who=c.author||c.authors||c.participant||"unknown";
-    card.appendChild(el("div","meta","u/"+who+" · "+ago(c.lastUpdated)+" · "+c.numMessages+" msg"+(c.muted?" · muted":"")));
+    card.appendChild(el("div","meta","u/"+who+" · "+(c.subreddit?("r/"+c.subreddit+" · "):"")+ago(c.lastUpdated)+" · "+c.numMessages+" msg"+(c.muted?" · muted":"")));
     const b=el("button","mini","Open"); b.onclick=(ev)=>{ev.stopPropagation(); openThread(c.id);}; const w=el("div","btns"); w.appendChild(b); card.appendChild(w);
     card.onclick=()=>openThread(c.id);
     box.appendChild(card);
@@ -2515,7 +2562,7 @@ async function openThread(cid){
     const conv=d.conversation||{};
     const card=el("div","card");
     card.appendChild(el("h3","",conv.subject||cid));
-    card.appendChild(el("div","meta","state: "+(conv.state||"new")+(conv.isHighlighted?" · highlighted":"")));
+    card.appendChild(el("div","meta","state: "+(conv.state||"new")+(conv.isHighlighted?" · highlighted":"")+(conv.subreddit?(" · r/"+conv.subreddit):"")));
     const bar=el("div","btns");
     function act(action,label,cls,extra){const b=el("button","mini "+(cls||""),label); b.onclick=async()=>{b.disabled=true; try{const r=await post("/api/modmail/"+cid+"/action",Object.assign({action:action},extra||{})); if(!r.ok)alert("failed: "+errText(r)); else openThread(cid);}catch(e){alert(e.message);} b.disabled=false;}; return b;}
     bar.appendChild(act(conv.state==="archived"?"unarchive":"archive", conv.state==="archived"?"Unarchive":"Archive","warn"));
