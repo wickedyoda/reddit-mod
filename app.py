@@ -2293,6 +2293,7 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
     </div>
     <div class="meta" id="us-policy"></div>
     <div id="us-list"></div>
+    <div class="meta">Change a user's <b>role</b> or <b>subreddits</b>, then press <b>Save</b> on that row — nothing is applied until you do. Disable/Enable, Reset pw, Require/Clear pw change and Delete take effect immediately.</div>
     <div class="meta">If a <b>reddit name</b> is given, the role is copied from r/glinet's moderator list (permission <code>all</code> or <code>config</code> → admin, otherwise mod) and the user must be a moderator of r/glinet. "Sync mod perms" re-reads the mod list: role updates follow their current permissions, and a console user who is no longer a mod gets disabled.</div>
     <div class="row" style="margin-top:14px;padding-top:12px;border-top:1px solid #2b2b3d">
       <button class="mini" id="logs-export" title="download every log file as one .zip">Export logs (.zip)</button>
@@ -2676,18 +2677,18 @@ async function loadUsers(){
       const tr=el("tr");
       tr.appendChild(el("td","",u.username));
       tr.appendChild(el("td","",u.reddit_name?("u/"+u.reddit_name):""));
+      // Edits to an existing user (role + subreddits) are staged and applied with Save.
+      const saveB=el("button","mini","Save"); saveB.disabled=true; saveB.title="no changes yet";
+      const markDirty=()=>{ saveB.disabled=false; saveB.className="mini ok"; saveB.title="apply the changes to this user"; tr.style.outline="1px solid #a1782f"; };
       const roleTd=el("td"); const sel=el("select"); ["admin","mod"].forEach(r=>{const o=el("option","",r); o.value=r; if(u.role===r)o.selected=true; sel.appendChild(o);});
-      sel.onchange=async()=>{const r=await post("/api/users/"+u.id+"/role",{role:sel.value}); if(!r.ok){alert(r.error||JSON.stringify(r)); loadUsers();}};
+      sel.onchange=markDirty;
       roleTd.appendChild(sel); tr.appendChild(roleTd);
       const subsTd=el("td");
       if(u.role==="admin") subsTd.appendChild(el("span","meta","all subs"));
       else (d.all_subs||[]).forEach(sub=>{
         const lab=el("label","chk"); lab.style.marginRight="8px";
         const cb=el("input"); cb.type="checkbox"; cb.value=sub; cb.checked=(u.subs||[]).some(x=>x.toLowerCase()===sub.toLowerCase());
-        cb.onchange=async()=>{
-          const picked=[...subsTd.querySelectorAll("input[type=checkbox]")].filter(i=>i.checked).map(i=>i.value);
-          try{const r=await post("/api/users/"+u.id+"/subs",{subs:picked}); if(!r.ok)alert(errText(r));}catch(e){alert(e.message);}
-        };
+        cb.onchange=markDirty;
         lab.appendChild(cb); lab.appendChild(document.createTextNode("r/"+sub)); subsTd.appendChild(lab);
       });
       tr.appendChild(subsTd);
@@ -2696,11 +2697,33 @@ async function loadUsers(){
       tr.appendChild(el("td","",u.last_login||"never"));
       const pwTd=el("td","",(u.pw_age_days==null?"?":u.pw_age_days+" d")+(u.must_change_pw?" · must change":"")); if(u.pw_expired)pwTd.className="tag r"; tr.appendChild(pwTd);
       const act=el("td");
+      saveB.onclick=async()=>{
+        saveB.disabled=true;
+        try{
+          let changed=0;
+          if(sel.value!==u.role){
+            const r=await post("/api/users/"+u.id+"/role",{role:sel.value});
+            if(!r.ok){alert(errText(r)); saveB.disabled=false; return;}
+            changed++;
+          }
+          if(u.role!=="admin"){
+            const picked=[...subsTd.querySelectorAll("input[type=checkbox]")].filter(i=>i.checked).map(i=>i.value);
+            const before=(u.subs||[]).map(x=>x.toLowerCase()).sort().join(",");
+            const after=picked.map(x=>x.toLowerCase()).sort().join(",");
+            if(before!==after){
+              const r=await post("/api/users/"+u.id+"/subs",{subs:picked});
+              if(!r.ok){alert(errText(r)); saveB.disabled=false; return;}
+              changed++;
+            }
+          }
+          if(changed){ loadUsers(); } else { saveB.disabled=true; saveB.className="mini"; saveB.title="no changes yet"; tr.style.outline=""; }
+        }catch(e){alert(e.message); saveB.disabled=false;}
+      };
       const b1=el("button","mini",u.active?"Disable":"Enable"); b1.onclick=async()=>{const r=await post("/api/users/"+u.id+"/active",{active:!u.active}); if(!r.ok)alert(r.error||JSON.stringify(r)); loadUsers();};
       const b2=el("button","mini","Reset pw"); b2.onclick=async()=>{const pw=prompt("__PWPOLICY__",""); if(pw===null)return; const r=await post("/api/users/"+u.id+"/password",{password:pw}); if(!r.ok)alert(r.error||JSON.stringify(r)); else alert("password set ("+(r.policy||"")+")");};
       const b3=el("button","mini","Delete"); b3.onclick=async()=>{if(!confirm("Delete user "+u.username+"?"))return; const r=await api("/api/users/"+u.id,{method:"DELETE"}); if(!r.ok)alert(r.error||JSON.stringify(r)); loadUsers();};
       const b4=el("button","mini",u.must_change_pw?"Clear pw change":"Require pw change"); b4.title="require a new password at the user's next login"; b4.onclick=async()=>{const r=await post("/api/users/"+u.id+"/require-pw-change",{value:!u.must_change_pw}); if(!r.ok)alert(r.error||JSON.stringify(r)); loadUsers();};
-      act.appendChild(b1); act.appendChild(b2); act.appendChild(b4); act.appendChild(b3); tr.appendChild(act);
+      act.appendChild(saveB); act.appendChild(b1); act.appendChild(b2); act.appendChild(b4); act.appendChild(b3); tr.appendChild(act);
       tb.appendChild(tr);
     });
     box.appendChild(tb);
