@@ -10,6 +10,7 @@ services:
     env_file: .env
     volumes:
       - reddit-mod-state:/data
+      - ./logs:/logs
     secrets:
       - reddit_refresh_token
       - reddit_client_auth

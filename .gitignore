@@ -11,3 +11,4 @@ __pycache__/
 *.db
 *.db-*
 session_secret
+logs/

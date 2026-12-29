@@ -8,6 +8,7 @@ Access token is cached in a state file (/data/token.json).
 from __future__ import annotations
 
 import json
+import logging
 import os
 import time
 import urllib.error
@@ -51,8 +52,15 @@ def access_token() -> str:
         data=data,
         headers={"Authorization": secret("reddit_client_auth"), "User-Agent": UA},
     )
-    with urllib.request.urlopen(req, timeout=30) as r:  # nosec B310
-        j = json.load(r)
+    dbg = logging.getLogger("reddit-mod.reddit")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:  # nosec B310
+            j = json.load(r)
+            dbg.debug(f"[reddit] POST /api/v1/access_token -> {r.status} expires_in={j.get('expires_in')} scope={str(j.get('scope', ''))[:80]}")
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", "replace")
+        dbg.error(f"[reddit] token refresh failed: HTTP {e.code} {raw[:200]}")
+        raise
     st["access_token"] = j["access_token"]
     st["expires_at"] = time.time() + int(j.get("expires_in", 3600)) - 60
     if j.get("refresh_token"):
@@ -62,15 +70,19 @@ def access_token() -> str:
 
 
 def http_json(url: str, method: str = "GET", form: dict | None = None, timeout: int = 45):
+    dbg = logging.getLogger("reddit-mod.reddit")
     headers = {"Authorization": "bearer " + access_token(), "User-Agent": UA, "Accept": "application/json"}
     data = urllib.parse.urlencode(form).encode() if form is not None else None
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    started = time.monotonic()
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:  # nosec B310
             raw = r.read().decode("utf-8", "replace")
+            dbg.debug(f"[reddit] {method} {url} -> {r.status} {int((time.monotonic() - started) * 1000)}ms {raw[:300]}")
             return r.status, (json.loads(raw) if raw else {})
     except urllib.error.HTTPError as e:
         raw = e.read().decode("utf-8", "replace")
+        dbg.debug(f"[reddit] {method} {url} -> {e.code} {int((time.monotonic() - started) * 1000)}ms {raw[:300]}")
         try:
             return e.code, json.loads(raw)
         except Exception:
