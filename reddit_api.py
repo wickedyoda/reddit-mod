@@ -75,14 +75,16 @@ def http_json(url: str, method: str = "GET", form: dict | None = None, timeout: 
     data = urllib.parse.urlencode(form).encode() if form is not None else None
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
     started = time.monotonic()
+    # log line is single-line: CR/LF stripped so a request-derived value cannot forge entries
+    safe_url = url.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")[:200]
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:  # nosec B310
             raw = r.read().decode("utf-8", "replace")
-            dbg.debug(f"[reddit] {method} {url} -> {r.status} {int((time.monotonic() - started) * 1000)}ms {raw[:300]}")
+            dbg.debug(f"[reddit] {method} {safe_url} -> {r.status} {int((time.monotonic() - started) * 1000)}ms {raw[:300]}")
             return r.status, (json.loads(raw) if raw else {})
     except urllib.error.HTTPError as e:
         raw = e.read().decode("utf-8", "replace")
-        dbg.debug(f"[reddit] {method} {url} -> {e.code} {int((time.monotonic() - started) * 1000)}ms {raw[:300]}")
+        dbg.debug(f"[reddit] {method} {safe_url} -> {e.code} {int((time.monotonic() - started) * 1000)}ms {raw[:300]}")
         try:
             return e.code, json.loads(raw)
         except Exception:
