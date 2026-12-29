@@ -19,7 +19,17 @@ from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
 
-from flask import Flask, Response, g, jsonify, redirect, render_template_string, request, session
+from flask import (
+    Flask,
+    Response,
+    g,
+    jsonify,
+    redirect,
+    render_template_string,
+    request,
+    send_from_directory,
+    session,
+)
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -43,6 +53,7 @@ PW_MAX_AGE_DAYS = max(1, int(os.environ.get("PW_MAX_AGE_DAYS", "90") or 90))
 PW_HISTORY_KEEP = max(0, int(os.environ.get("PW_HISTORY_KEEP", "2") or 2))
 DB_PATH = os.environ.get("CONSOLE_DB", "/data/console.db")
 SECRET_FILE = Path(os.environ.get("SESSION_SECRET_FILE", "/data/session_secret"))
+STATIC_DIR = Path(__file__).resolve().parent / "static"
 BOOT_AUTH_FILE = Path(os.environ.get("WEBGUI_AUTH_FILE", "/run/secrets/webgui_auth"))
 
 AUDIT_FILE = Path(os.environ.get("AUDIT_LOG", "/data/audit.log"))
@@ -862,12 +873,13 @@ def _log_request(resp):
 
 # --------------------------------------------------------------------------- routes: auth
 LOGIN_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Sign in — r/glinet mod console</title>
+<title>Sign in — r/glinet mod console</title><link rel="icon" href="/favicon.ico" sizes="any"><link rel="icon" type="image/png" href="/favicon.png"><link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <style>
 :root{color-scheme:dark}
 *{box-sizing:border-box}
 body{margin:0;font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#12121a;color:#e6e6ef;min-height:100vh;display:flex;flex-direction:column}
-header{display:flex;align-items:baseline;gap:12px;padding:14px 20px;background:#1a1a26;border-bottom:1px solid #2b2b3d}
+header{display:flex;align-items:center;gap:12px;padding:14px 20px;background:#1a1a26;border-bottom:1px solid #2b2b3d}
+header img.logo{width:40px;height:40px;border-radius:9px;display:block}
 header h1{font-size:18px;margin:0}
 header .sub{font-size:12px;opacity:.6}
 .wrap{flex:1;display:flex;justify-content:center;align-items:center;padding:24px}
@@ -884,7 +896,7 @@ button:hover{background:#5a4bc4}
 .foot{font-size:11px;opacity:.5;margin-top:14px}
 </style></head>
 <body>
-<header><h1>r/glinet mod console</h1><span class="sub">moderation &amp; wiki sync</span></header>
+<header><img class="logo" src="/logo.png" alt="r/glinet mod console logo" width="40" height="40"><h1>r/glinet mod console</h1><span class="sub">moderation &amp; wiki sync</span></header>
 <div class="wrap"><form class="card" method="post" action="/login">
 <h2>Sign in</h2><div class="sub">Use your console account (ask an admin if you don't have one).</div>
 <label for="u">Username</label><input id="u" name="username" autocomplete="username" autofocus>
@@ -901,6 +913,27 @@ def _idle_label() -> str:
         h = secs // 3600
         return f"{h} hour" + ("" if h == 1 else "s")
     return f"{max(1, secs // 60)} minutes"
+
+
+# --------------------------------------------------------------------------- routes: brand assets
+@app.get("/logo.png")
+def brand_logo():
+    return send_from_directory(STATIC_DIR, "logo.png", max_age=86400)
+
+
+@app.get("/favicon.ico")
+def brand_favicon_ico():
+    return send_from_directory(STATIC_DIR, "favicon.ico", max_age=86400)
+
+
+@app.get("/favicon.png")
+def brand_favicon_png():
+    return send_from_directory(STATIC_DIR, "favicon.png", max_age=86400)
+
+
+@app.get("/apple-touch-icon.png")
+def brand_touch_icon():
+    return send_from_directory(STATIC_DIR, "logo-180.png", max_age=86400)
 
 
 @app.get("/login")
@@ -1405,11 +1438,12 @@ def api_item(fullname: str):
 
 # --------------------------------------------------------------------------- routes: own password
 ACCOUNT_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>r/glinet mod console · password</title>
+<title>r/glinet mod console · password</title><link rel="icon" href="/favicon.ico" sizes="any"><link rel="icon" type="image/png" href="/favicon.png"><link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <style>
 :root{color-scheme:dark}
 body{margin:0;font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#12121a;color:#e6e6ef}
-header{display:flex;align-items:baseline;gap:12px;padding:14px 20px;background:#1a1a26;border-bottom:1px solid #2b2b3d;flex-wrap:wrap}
+header{display:flex;align-items:center;gap:12px;padding:14px 20px;background:#1a1a26;border-bottom:1px solid #2b2b3d;flex-wrap:wrap}
+header img.logo{width:32px;height:32px;border-radius:8px;display:block}
 h1{font-size:18px;margin:0}header .sub{font-size:12px;opacity:.6;margin-left:auto}
 .wrap{display:flex;justify-content:center;padding:24px}
 .card{background:#1a1a26;border:1px solid #2b2b3d;border-radius:10px;padding:22px 24px;width:420px;max-width:100%}
@@ -1425,7 +1459,7 @@ button:hover{background:#5a4bc4}
 .back{font-size:12px}
 @media (max-width:760px){.card{padding:14px}.wrap{padding:12px}}
 </style></head><body>
-<header><h1>r/glinet mod console</h1><span class="sub">{{ user }}</span></header>
+<header><img class="logo" src="/logo.png" alt="" width="32" height="32"><h1>r/glinet mod console</h1><span class="sub">{{ user }}</span></header>
 <div class="wrap"><form class="card" method="post" action="/account">
 <h2>Change your password</h2>
 <div class="meta">Signed in as <b>{{ user }}</b> ({{ role }}).</div>
@@ -1661,12 +1695,13 @@ def api_users_delete(uid):
 # --------------------------------------------------------------------------- html
 HTML = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>r/glinet mod console</title>
+<title>r/glinet mod console</title><link rel="icon" href="/favicon.ico" sizes="any"><link rel="icon" type="image/png" href="/favicon.png"><link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <style>
 :root{color-scheme:dark}
 *,*::before,*::after{box-sizing:border-box}
 body{margin:0;font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#12121a;color:#e6e6ef}
-header{display:flex;align-items:baseline;gap:12px;padding:14px 20px;background:#1a1a26;border-bottom:1px solid #2b2b3d;flex-wrap:wrap}
+header{display:flex;align-items:center;gap:12px;padding:14px 20px;background:#1a1a26;border-bottom:1px solid #2b2b3d;flex-wrap:wrap}
+header img.logo{width:32px;height:32px;border-radius:8px;display:block}
 h1{font-size:18px;margin:0}
 #who{opacity:.65;font-size:12px;margin-left:auto}
 nav{display:flex;gap:8px;padding:12px 20px;flex-wrap:wrap}
@@ -1751,7 +1786,7 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
 </style></head>
 <body>
 <div id="item-pane" aria-live="polite"></div>
-<header><h1>r/glinet mod console</h1><span id="who">__SUB__ · signed in as <b>__USER__</b> (__ROLE__) · password __PWAGE__</span>
+<header><img class="logo" src="/logo.png" alt="" width="32" height="32"><h1>r/glinet mod console</h1><span id="who">__SUB__ · signed in as <b>__USER__</b> (__ROLE__) · password __PWAGE__</span>
 <a class="mini" href="/">Home</a>
 <a class="mini" id="admin-options" href="/users" style="display:none">Admin options</a>
 <a class="mini" href="/account">Password</a>
