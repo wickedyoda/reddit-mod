@@ -90,9 +90,15 @@ def setup_logging() -> bool:
 
 
 def log(msg: str, level: str = "info") -> None:
-    """Log through the root logger (stdout + $LOG_DIR/reddit-mod.log), filtered by LOG_LEVEL."""
+    """Log through the root logger (stdout + $LOG_DIR/reddit-mod.log), filtered by LOG_LEVEL.
+
+    Every line is flattened to one line and capped: CR/LF and other control characters are
+    dropped so no request value can forge an extra log entry.
+    """
     lvl = getattr(logging, str(level).strip().upper(), None)
-    logging.getLogger().log(lvl if isinstance(lvl, int) else logging.INFO, msg)
+    flat = " ".join(str(msg).splitlines())
+    flat = "".join(ch for ch in flat if ch >= " " or ch == "\t")[:4000]
+    logging.getLogger().log(lvl if isinstance(lvl, int) else logging.INFO, flat)
 BOOT_AUTH_FILE = Path(os.environ.get("WEBGUI_AUTH_FILE", "/run/secrets/webgui_auth"))
 
 AUDIT_FILE = Path(os.environ.get("AUDIT_LOG", "/data/audit.log"))
@@ -926,7 +932,8 @@ def _log_request(resp):
             f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} [http] {request.remote_addr} {uname} {request.method} {request.path} -> {resp.status_code}"
         )
         if request.query_string:
-            log(f"[http:debug] {request.method} {request.path}?{request.query_string.decode('utf-8', 'replace')[:200]} ua={request.headers.get('User-Agent', '')[:120]}", "debug")
+            # only the size of the query string is logged — values may contain user data
+            log(f"[http:debug] {request.method} {request.path} query_len={len(request.query_string)} ua={request.headers.get('User-Agent', '')[:120]}", "debug")
     except Exception:  # noqa: BLE001
         pass
     return resp
