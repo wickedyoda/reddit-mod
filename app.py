@@ -1675,9 +1675,10 @@ def api_change_password():
     if not check_password_hash(row["password_hash"], existing):
         return jsonify({"ok": False, "error": "current credential is wrong"}), 400
     ok, why = set_user_password(g.user["id"], replacement)
-    log_action("console:credential-rotation", g.user["username"], ok)
     if not ok:
+        log_action("console:credential-rotation", g.user["username"], False)
         return jsonify({"ok": False, "error": why}), 400
+    log_action("console:credential-rotation", g.user["username"], True)
     return jsonify({"ok": True, "days_left": PW_MAX_AGE_DAYS})
 
 
