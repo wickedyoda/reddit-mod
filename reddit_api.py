@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -41,10 +42,21 @@ def save_state(state: dict) -> None:
     tmp.replace(STATE)
 
 
+_TOKEN_LOCK = threading.Lock()
+
+
 def access_token() -> str:
     st = load_state()
     if st.get("access_token") and st.get("expires_at", 0) > time.time() + 60:
         return st["access_token"]
+    with _TOKEN_LOCK:
+        st = load_state()
+        if st.get("access_token") and st.get("expires_at", 0) > time.time() + 60:
+            return st["access_token"]
+        return _refresh_access_token(st)
+
+
+def _refresh_access_token(st: dict) -> str:
     refresh = st.get("refresh_token") or secret("reddit_refresh_token")
     data = urllib.parse.urlencode({"grant_type": "refresh_token", "refresh_token": refresh}).encode()
     req = urllib.request.Request(

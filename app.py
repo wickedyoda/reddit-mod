@@ -517,7 +517,8 @@ AUDIT_LOCK = threading.Lock()
 
 def _audit_user() -> str:
     """Audit-trail identity: the signed-in username only, read back by a narrow
-    query so no credential material ever rides along into the log."""
+    query so no credential material ever rides along into the log.
+    Returns system outside a request (background bulk jobs pass the user explicitly)."""
     try:
         uid = session.get("uid")
         if not uid:
@@ -534,6 +535,8 @@ def _audit_user() -> str:
         finally:
             conn.close()
         return (row["username"] if row else "system") or "system"
+    except RuntimeError:
+        return "system"
     except Exception:
         return "system"
 
@@ -566,10 +569,10 @@ def load_audit_log() -> None:
         log(f"audit log read failed: {type(exc).__name__}", "warning")
 
 
-def log_action(action: str, detail: str, ok: bool) -> None:
+def log_action(action: str, detail: str, ok: bool, user: str | None = None) -> None:
     entry = {
         "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "user": _audit_user(),
+        "user": user or _audit_user(),
         "action": action,
         "detail": detail,
         "ok": ok,
@@ -776,7 +779,7 @@ MODERATE_ACTIONS = {
 }
 
 
-def moderate(thing_id: str, action: str, reason_id: str = "", mod_note: str = "") -> dict:
+def moderate(thing_id: str, action: str, reason_id: str = "", mod_note: str = "", user: str | None = None) -> dict:
     if action not in MODERATE_ACTIONS:
         return {"ok": False, "error": f"unknown action {action!r}"}
     path, base = MODERATE_ACTIONS[action]
@@ -793,7 +796,7 @@ def moderate(thing_id: str, action: str, reason_id: str = "", mod_note: str = ""
         reason_ok = st2 == 200 and not errors2
         if not reason_ok:
             errors = errors2
-    log_action(f"mod:{action}", thing_id + (f" reason={reason_id[:8]}" if reason_id else ""), ok)
+    log_action(f"mod:{action}", thing_id + (f" reason={reason_id[:8]}" if reason_id else ""), ok, user=user)
     log(f"[moderate] {action} {thing_id} -> status={st} ok={ok} errors={errors} body={json.dumps(res, ensure_ascii=False)[:400]}", "debug")
     out = {"ok": ok, "status": st, "errors": errors}
     if reason_ok is not None:
@@ -1437,6 +1440,48 @@ def api_moderate():
     return jsonify(moderate(thing_id, action, str(body.get("reason_id", "")), str(body.get("mod_note", ""))))
 
 
+BULK_JOBS: dict = {}
+BULK_JOBS_LOCK = threading.Lock()
+BULK_JOB_TTL = 1800
+
+
+def _bulk_trim() -> None:
+    cutoff = time.time() - BULK_JOB_TTL
+    for k in [k for k, v in BULK_JOBS.items() if v.get("finished_at") and v["finished_at"] < cutoff]:
+        BULK_JOBS.pop(k, None)
+
+
+def _bulk_worker(job_id: str, ids: list, action: str, reason_id: str, mod_note: str, user: str) -> None:
+    """Run the slow part (one Reddit call per item, ~0.5 s each) off the request thread,
+    so a 50-item bulk approve cannot outlive the browser/proxy timeout."""
+    try:
+        for thing_id in ids:
+            try:
+                res = moderate(thing_id, action, reason_id, mod_note, user=user)
+            except Exception as exc:  # noqa: BLE001 - a single bad item must not kill the job
+                res = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:160]}"}
+                log_action(f"mod:{action}", f"{thing_id} error={type(exc).__name__}", False, user=user)
+            with BULK_JOBS_LOCK:
+                job = BULK_JOBS.get(job_id)
+                if job is None:
+                    return
+                job["done"] += 1
+                if res.get("ok"):
+                    job["succeeded"] += 1
+                else:
+                    job["failed"] += 1
+                    if len(job["errors"]) < 25:
+                        job["errors"].append({"id": thing_id, "error": res.get("error") or f"HTTP {res.get('status')}"})
+            time.sleep(0.15)
+    finally:
+        with BULK_JOBS_LOCK:
+            job = BULK_JOBS.get(job_id)
+            if job is not None:
+                job["finished"] = True
+                job["finished_at"] = time.time()
+                log(f"[bulk] {action} job={job_id} done {job['succeeded']} ok / {job['failed']} failed of {job['total']}")
+
+
 @app.post("/api/moderate/bulk")
 @login_required()
 def api_moderate_bulk():
@@ -1450,17 +1495,33 @@ def api_moderate_bulk():
     ids = [str(i) for i in ids if str(i).startswith(("t1_", "t3_"))]
     if not ids:
         return jsonify({"ok": False, "error": "no valid ids"}), 400
-    results = []
-    succeeded = failed = 0
-    for thing_id in ids:
-        res = moderate(thing_id, action, str(body.get("reason_id", "")), str(body.get("mod_note", "")))
-        results.append({"id": thing_id, "ok": res.get("ok"), "status": res.get("status"), "error": res.get("error")})
-        if res.get("ok"):
-            succeeded += 1
-        else:
-            failed += 1
-        time.sleep(0.15)
-    return jsonify({"ok": failed == 0, "succeeded": succeeded, "failed": failed, "results": results})
+    u = g.get("user") or {}
+    user = u.get("username") or _audit_user()
+    job_id = pysecrets.token_hex(6)
+    with BULK_JOBS_LOCK:
+        _bulk_trim()
+        BULK_JOBS[job_id] = {
+            "action": action, "total": len(ids), "done": 0, "succeeded": 0, "failed": 0,
+            "errors": [], "started_at": time.time(), "finished": False, "finished_at": None,
+        }
+    threading.Thread(target=_bulk_worker, args=(job_id, ids, action, str(body.get("reason_id", "")), str(body.get("mod_note", "")), user), daemon=True).start()
+    log(f"[bulk] started {action} job={job_id} n={len(ids)} by={user}")
+    return jsonify({"ok": True, "job": job_id, "total": len(ids), "action": action})
+
+
+@app.get("/api/moderate/bulk/<job_id>")
+@login_required()
+def api_moderate_bulk_status(job_id: str):
+    with BULK_JOBS_LOCK:
+        job = BULK_JOBS.get(job_id)
+        if not job:
+            return jsonify({"ok": False, "error": "unknown bulk job (expired?)"}), 404
+        snap = {k: job[k] for k in ("action", "total", "done", "succeeded", "failed", "finished")}
+        snap["errors"] = list(job["errors"])[:10]
+    snap["ok"] = True
+    snap["job"] = job_id
+    snap["elapsed"] = round((job.get("finished_at") or time.time()) - job["started_at"], 1)
+    return jsonify(snap)
 
 
 @app.post("/api/useraction")
@@ -2312,6 +2373,7 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
       <button class="mini warn" data-bulk="lock">Lock selected</button>
       <button class="mini warn" data-bulk="unlock">Unlock selected</button>
       <button class="mini" data-bulk="ignore_reports">Ignore reports</button>
+      <span class="meta" id="mq-bulk-status"></span>
     </div>
   </div>
   <div id="mq"></div>
@@ -2523,15 +2585,40 @@ function selIds(){return Array.from(document.querySelectorAll("#mq .mq-cb:checke
 function syncSel(){const boxes=document.querySelectorAll("#mq .mq-cb"); const n=selIds().length; const sc=document.getElementById("mq-selcount"); if(sc)sc.textContent=n+" selected"; const all=document.getElementById("mq-all"); if(all){all.checked=boxes.length>0&&n===boxes.length; all.indeterminate=n>0&&n<boxes.length;}}
 document.getElementById("mq").addEventListener("change",e=>{if(e.target.classList.contains("mq-cb"))syncSel();});
 document.getElementById("mq-all").onchange=e=>{document.querySelectorAll("#mq .mq-cb").forEach(b=>{b.checked=e.target.checked;}); syncSel();};
+let BULK_RUNNING=false;
+async function bulkWatch(job, action, say){
+  const started=Date.now(); let st=null;
+  while(true){
+    await new Promise(res=>setTimeout(res, 900));
+    st=await api("/api/moderate/bulk/"+job);
+    if(!st.ok) break;
+    say(action+" "+st.done+"/"+st.total+" · "+st.succeeded+" ok · "+st.failed+" failed");
+    if(st.finished) break;
+    if(Date.now()-started>15*60*1000){ say(action+" still running in background ("+st.done+"/"+st.total+") — reload to see the queue"); return st; }
+  }
+  return st;
+}
 document.querySelectorAll("[data-bulk]").forEach(b=>b.onclick=async()=>{
+  if(BULK_RUNNING){alert("a bulk job is already running — wait for it to finish");return;}
   const ids=selIds(); if(!ids.length){alert("select at least one item first");return;}
   const action=b.dataset.bulk;
   if(!confirm(action+" "+ids.length+" selected item(s)?"))return;
   const body={ids:ids, action:action};
   if(action==="remove"){const rs=document.getElementById("mq-bulk-reason"); if(rs&&rs.value) body.reason_id=rs.value;}
-  b.disabled=true;
-  try{const r=await post("/api/moderate/bulk", body); alert("bulk "+action+": "+r.succeeded+" ok, "+r.failed+" failed"); loadMQ();}catch(e){alert("bulk failed: "+e.message);}
-  b.disabled=false;
+  const say=(t)=>{const s=document.getElementById("mq-bulk-status"); if(s)s.textContent=t;};
+  BULK_RUNNING=true; b.disabled=true; say(action+" "+ids.length+" item(s): starting…");
+  try{
+    const r0=await post("/api/moderate/bulk", body);
+    if(!r0.ok) throw new Error(errText(r0));
+    const st=await bulkWatch(r0.job, action, say);
+    if(st&&st.finished){
+      const errs=(st.errors||[]).slice(0,3).map(e=>e.id+": "+e.error).join(" | ");
+      alert("bulk "+action+": "+st.succeeded+" ok, "+st.failed+" failed"+(errs?("\n"+errs+(st.failed>3?"\n… and "+(st.failed-3)+" more":"")):""));
+      say("bulk "+action+" done: "+st.succeeded+" ok, "+st.failed+" failed");
+      loadMQ();
+    }
+  }catch(e){alert("bulk failed: "+(e.message||e)); say("bulk error: "+(e.message||e));}
+  b.disabled=false; BULK_RUNNING=false;
 });
 
 // ---- modmail
