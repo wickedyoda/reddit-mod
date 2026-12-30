@@ -2381,8 +2381,19 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
   .mq-side .btns{flex-direction:row;flex-wrap:wrap}
   .mq-side .btns button,.mq-side .btns select{width:auto;flex:1 1 auto}
 }
+#bulk-banner{position:fixed;top:0;left:0;right:0;z-index:99999;display:none;background:#181826;border-bottom:1px solid #4b3fa8;box-shadow:0 6px 20px rgba(0,0,0,.5);padding:8px 14px 6px}
+#bulk-banner.on{display:block}
+#bulk-banner .brow{display:flex;align-items:center;gap:10px;max-width:1400px;margin:0 auto;font-size:13px}
+#bulk-banner .bspin{width:14px;height:14px;flex:0 0 auto;border:2px solid #6a5cd0;border-top-color:transparent;border-radius:50%;animation:bspin .8s linear infinite}
+#bulk-banner.done .bspin{animation:none;border-color:#2f9e44}
+@keyframes bspin{to{transform:rotate(360deg)}}
+#bulk-banner .btext{flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#bulk-track{height:4px;border-radius:2px;background:#0e0e15;overflow:hidden;max-width:1400px;margin:6px auto 0}
+#bulk-fill{height:100%;width:0;background:linear-gradient(90deg,#4b3fa8,#6a5cd0);transition:width .25s linear}
+#bulk-banner.done #bulk-fill{background:#2f9e44}
 </style></head>
 <body>
+<div id="bulk-banner" role="status" aria-live="polite"><div class="brow"><span class="bspin"></span><span class="btext" id="bulk-banner-text"></span><button class="mini" id="bulk-banner-hide">✕</button></div><div id="bulk-track"><div id="bulk-fill"></div></div></div>
 <div id="item-pane" aria-live="polite"></div>
 <header><img class="logo" src="/logo.png" alt="" width="32" height="32"><h1>mod console</h1><span id="sub-pick" style="display:none" title="subreddit you are moderating"><select id="sub-select"></select></span><span id="who">__SUB__ · signed in as <b>__USER__</b> (__ROLE__) · password __PWAGE__</span>
 <a class="mini" href="/">Home</a>
@@ -2648,6 +2659,25 @@ function selIds(){return Array.from(document.querySelectorAll("#mq .mq-cb:checke
 function syncSel(){const boxes=document.querySelectorAll("#mq .mq-cb"); const n=selIds().length; const sc=document.getElementById("mq-selcount"); if(sc)sc.textContent=n+" selected"; const all=document.getElementById("mq-all"); if(all){all.checked=boxes.length>0&&n===boxes.length; all.indeterminate=n>0&&n<boxes.length;}}
 document.getElementById("mq").addEventListener("change",e=>{if(e.target.classList.contains("mq-cb"))syncSel();});
 document.getElementById("mq-all").onchange=e=>{document.querySelectorAll("#mq .mq-cb").forEach(b=>{b.checked=e.target.checked;}); syncSel();};
+const BULK_UI={hideT:null, baseTitle:document.title};
+function bulkBannerShow(text, done, pct){
+  const b=document.getElementById("bulk-banner"); if(!b) return;
+  if(BULK_UI.hideT){clearTimeout(BULK_UI.hideT); BULK_UI.hideT=null;}
+  b.classList.add("on"); b.classList.toggle("done", !!done);
+  const t=document.getElementById("bulk-banner-text"); if(t) t.textContent=text;
+  const f=document.getElementById("bulk-fill"); if(f) f.style.width=Math.max(0,Math.min(100, (pct==null?0:pct)))+"%";
+}
+function bulkBannerProgress(label, st){
+  const pct=st.total?Math.round(100*st.done/st.total):0;
+  bulkBannerShow(label+": "+st.done+"/"+st.total+" · "+st.succeeded+" ok · "+st.failed+" failed", false, pct);
+  document.title="("+st.done+"/"+st.total+") "+BULK_UI.baseTitle;
+}
+function bulkBannerDone(text, ok){
+  bulkBannerShow(text, true, 100);
+  document.title=BULK_UI.baseTitle;
+  BULK_UI.hideT=setTimeout(()=>{const b=document.getElementById("bulk-banner"); if(b) b.classList.remove("on");}, ok?8000:20000);
+}
+document.getElementById("bulk-banner-hide").onclick=()=>{const b=document.getElementById("bulk-banner"); if(b) b.classList.remove("on"); document.title=BULK_UI.baseTitle;};
 let BULK_RUNNING=false;
 async function bulkWatch(job, action, say){
   const started=Date.now(); let st=null;
@@ -2656,6 +2686,7 @@ async function bulkWatch(job, action, say){
     st=await api("/api/moderate/bulk/"+job);
     if(!st.ok) break;
     say(action+" "+st.done+"/"+st.total+" · "+st.succeeded+" ok · "+st.failed+" failed");
+    bulkBannerProgress(action, st);
     if(st.finished) break;
     if(Date.now()-started>15*60*1000){ say(action+" still running in background ("+st.done+"/"+st.total+") — reload to see the queue"); return st; }
   }
@@ -2670,6 +2701,7 @@ document.querySelectorAll("[data-bulk]").forEach(b=>b.onclick=async()=>{
   if(action==="remove"){const rs=document.getElementById("mq-bulk-reason"); if(rs&&rs.value) body.reason_id=rs.value;}
   const say=(t)=>{const s=document.getElementById("mq-bulk-status"); if(s)s.textContent=t;};
   BULK_RUNNING=true; b.disabled=true; say(action+" "+ids.length+" item(s): starting…");
+  bulkBannerShow(action+" "+ids.length+" item(s): starting…", false, 0);
   try{
     const r0=await post("/api/moderate/bulk", body);
     if(!r0.ok) throw new Error(errText(r0));
@@ -2678,9 +2710,10 @@ document.querySelectorAll("[data-bulk]").forEach(b=>b.onclick=async()=>{
       const errs=(st.errors||[]).slice(0,3).map(e=>e.id+": "+e.error).join(" | ");
       alert("bulk "+action+": "+st.succeeded+" ok, "+st.failed+" failed"+(errs?("\n"+errs+(st.failed>3?"\n… and "+(st.failed-3)+" more":"")):""));
       say("bulk "+action+" done: "+st.succeeded+" ok, "+st.failed+" failed");
+      bulkBannerDone("bulk "+action+" finished: "+st.succeeded+" ok, "+st.failed+" failed", st.failed===0);
       loadMQ();
     }
-  }catch(e){alert("bulk failed: "+(e.message||e)); say("bulk error: "+(e.message||e));}
+  }catch(e){alert("bulk failed: "+(e.message||e)); say("bulk error: "+(e.message||e)); bulkBannerDone("bulk "+action+" failed: "+(e.message||e), false);}
   b.disabled=false; BULK_RUNNING=false;
 });
 
@@ -2744,6 +2777,7 @@ document.querySelectorAll("[data-mmbulk]").forEach(b=>b.onclick=async()=>{
   const body={ids:ids, action:action}; if(action==="mute") body.days=days;
   const say=(t)=>{const s=document.getElementById("mm-bulk-status"); if(s) s.textContent=t;};
   MMBULK_RUNNING=true; b.disabled=true; say(label+" "+ids.length+" conversation(s): starting…");
+  bulkBannerShow("modmail "+label+" "+ids.length+" conversation(s): starting…", false, 0);
   try{
     const r0=await post("/api/modmail/bulk", body);
     if(!r0.ok) throw new Error(errText(r0));
@@ -2753,6 +2787,7 @@ document.querySelectorAll("[data-mmbulk]").forEach(b=>b.onclick=async()=>{
       st=await api("/api/modmail/bulk/"+r0.job);
       if(!st.ok) break;
       say(label+" "+st.done+"/"+st.total+" · "+st.succeeded+" ok · "+st.failed+" failed");
+      bulkBannerProgress("modmail "+label, st);
       if(st.finished) break;
       if(Date.now()-started>15*60*1000){ say(label+" still running in background ("+st.done+"/"+st.total+") — reload to see"); break; }
     }
@@ -2760,9 +2795,10 @@ document.querySelectorAll("[data-mmbulk]").forEach(b=>b.onclick=async()=>{
       const errs=(st.errors||[]).slice(0,3).map(e=>e.id+": "+e.error).join(" | ");
       alert("modmail "+action+": "+st.succeeded+" ok, "+st.failed+" failed"+(errs?("\n"+errs+(st.failed>3?"\n… and "+(st.failed-3)+" more":"")):""));
       say("modmail "+action+" done: "+st.succeeded+" ok, "+st.failed+" failed");
+      bulkBannerDone("modmail "+label+" finished: "+st.succeeded+" ok, "+st.failed+" failed", st.failed===0);
       loadMM();
     }
-  }catch(e){alert("modmail bulk failed: "+(e.message||e)); say("modmail bulk error: "+(e.message||e));}
+  }catch(e){alert("modmail bulk failed: "+(e.message||e)); say("modmail bulk error: "+(e.message||e)); bulkBannerDone("modmail "+action+" failed: "+(e.message||e), false);}
   b.disabled=false; MMBULK_RUNNING=false;
 });
 async function openThread(cid){
