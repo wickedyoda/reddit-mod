@@ -695,7 +695,7 @@ def modqueue(limit: int = 50, category: str = "needs_review") -> dict:
     admin_removed = 0
     for ch in j.get("data", {}).get("children", []):
         d = ch.get("data", {})
-        is_admin_removed = "Removed by Reddit" in ((d.get("body") or "") + " " + (d.get("title") or ""))
+        is_admin_removed = "Removed by Reddit" in ((d.get("body") or "") + " " + (d.get("selftext") or "") + " " + (d.get("title") or ""))
         if is_admin_removed:
             admin_removed += 1
         reports = []
@@ -704,7 +704,8 @@ def modqueue(limit: int = 50, category: str = "needs_review") -> dict:
                 reports.append(f"{r[0]} x{r[1]}" if len(r) > 1 else str(r[0]))
         edited = d.get("edited")
         edited_utc = int(edited) if isinstance(edited, (int, float)) and not isinstance(edited, bool) and edited else None
-        raw_body = d.get("body") or ""
+        raw_body = d.get("body") or d.get("selftext") or ""
+        post_url = (d.get("url") or "") if (ch.get("kind") == "t3" and not d.get("is_self")) else ""
         items.append(
             {
                 "kind": ch.get("kind"),
@@ -712,6 +713,8 @@ def modqueue(limit: int = 50, category: str = "needs_review") -> dict:
                 "title": d.get("title") or d.get("link_title") or "",
                 "body": raw_body[:4000],
                 "body_truncated": len(raw_body) > 4000,
+                "self_post": bool(d.get("is_self")),
+                "url": post_url,
                 "author": d.get("author"),
                 "created_utc": d.get("created_utc"),
                 "edited_utc": edited_utc,
@@ -1736,6 +1739,7 @@ def api_item(fullname: str):
         "id": d.get("name") or fullname,
         "title": d.get("title") or "",
         "body": (d.get("selftext") if d.get("selftext") is not None else d.get("body")) or "",
+        "url": (d.get("url") or "") if d.get("is_self") is False else "",
         "author": d.get("author"),
         "created_utc": d.get("created_utc"),
         "edited_utc": (int(d["edited"]) if isinstance(d.get("edited"), (int, float)) and not isinstance(d.get("edited"), bool) and d.get("edited") else None),
@@ -2455,9 +2459,16 @@ function renderMQ(d){
     const adminRemoved = it.admin_removed || it.removed_by_category==="reddit" || /Removed by Reddit/.test(it.title||"") || /Removed by Reddit/.test(it.body||"");
     if(adminRemoved) main.appendChild(el("div","meta","⚠ removed by Reddit admins — Reddit may answer HTTP 500 to Approve/Remove/Spam; you can still try"));
     if(it.reports&&it.reports.length){const rep=el("div","meta"); it.reports.forEach(r=>rep.appendChild(el("span","tag r",r))); main.appendChild(rep);}
-    if(it.body) main.appendChild(el("div","body",it.body));
-    else if(it.kind==="t1") main.appendChild(el("div","meta","(comment body not returned by the API for this item — open on Reddit)"));
-    if(it.body_truncated) main.appendChild(el("div","meta","… comment truncated here — open on Reddit for the rest"));
+    if(it.body){
+      const bd=el("div","body",it.body);
+      if(String(it.body).length>900){ bd.style.maxHeight="9.5em"; bd.style.overflow="hidden"; bd.style.cursor="pointer"; bd.title="click to expand";
+        bd.onclick=()=>{const open=bd.style.maxHeight==="none"; bd.style.maxHeight=open?"9.5em":"none"; bd.title=open?"click to expand":"click to collapse";};
+      }
+      main.appendChild(bd);
+    } else if(it.kind==="t1") main.appendChild(el("div","meta","(comment body not returned by the API for this item — open on Reddit)"));
+    else if(it.kind==="t3" && !it.self_post) main.appendChild(el("div","meta","(link post — no text body)"));
+    if(it.body_truncated) main.appendChild(el("div","meta","… text stops at 4000 chars — open on Reddit for the rest"));
+    if(it.url){const w=el("div","meta","link: "); const a=el("a","",it.url); a.href=it.url; a.target="_blank"; a.rel="noopener"; w.appendChild(a); main.appendChild(w);}
     if(it.permalink){const a=el("a","","open on Reddit"); a.href=it.permalink; a.target="_blank"; a.rel="noopener"; const w=el("div","meta"); w.appendChild(a); main.appendChild(w);}
     // right-side tools: see the item + approve/deny without leaving the console
     let reasonSel=null;
@@ -2880,6 +2891,7 @@ async function ipLoad(fullname){
     h+='<h3>'+ipEsc(title)+'</h3>';
     h+='<div class="meta">u/'+ipEsc(it.author)+' · '+ago(it.created_utc)+(it.edited_utc?" · edited "+ago(it.edited_utc):"")+' · score '+ipEsc(it.score)+(it.num_comments!=null?" · "+it.num_comments+" comments":"")+(it.removed_by_category?" · removed: "+ipEsc(it.removed_by_category):"")+(it.locked?" · locked":"")+'</div>';
     if(it.body) h+='<div class="body">'+ipEsc(String(it.body).slice(0,4000))+'</div>';
+    if(it.url) h+='<div class="meta">link: <a href="'+ipEsc(it.url)+'" target="_blank" rel="noopener">'+ipEsc(it.url)+'</a></div>';
     if(it.permalink) h+='<div class="meta"><a href="'+ipEsc(it.permalink)+'" target="_blank" rel="noopener">open on Reddit</a></div>';
     h+='</div>';
     h+='<div class="card"><div class="meta">Moderate this item</div><div class="btns" id="ip-tools"></div><div class="msg" id="ip-msg"></div></div>';
