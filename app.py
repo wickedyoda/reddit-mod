@@ -685,18 +685,28 @@ MODQUEUE_CATEGORIES = {
 }
 
 
-def modqueue(limit: int = 50, category: str = "needs_review") -> dict:
+def modqueue(limit: int = 50, category: str = "needs_review", after: str | None = None) -> dict:
     category = (category or "needs_review").strip().lower()
     spec = MODQUEUE_CATEGORIES.get(category)
     if not spec:
         return {"ok": False, "status": 400, "error": "unknown mod queue category"}
     endpoint, label = spec
-    st, j = rget(f"/r/{current_sub()}/{endpoint}?limit={limit}&raw_json=1")
+    try:
+        limit = max(1, min(int(limit), 100))
+    except (TypeError, ValueError):
+        limit = 50
+    if after and not re.fullmatch(r"(t1|t3)_[A-Za-z0-9]+", str(after)):
+        after = None
+    url = f"/r/{current_sub()}/{endpoint}?limit={limit}&raw_json=1"
+    if after:
+        url += "&after=" + urllib.parse.quote(str(after), safe="")
+    st, j = rget(url)
     if st != 200:
         return {"ok": False, "status": st, "error": str(j)[:300]}
+    listing = j.get("data") or {}
     items = []
     admin_removed = 0
-    for ch in j.get("data", {}).get("children", []):
+    for ch in listing.get("children", []):
         d = ch.get("data", {})
         is_admin_removed = "Removed by Reddit" in ((d.get("body") or "") + " " + (d.get("selftext") or "") + " " + (d.get("title") or ""))
         if is_admin_removed:
@@ -730,7 +740,11 @@ def modqueue(limit: int = 50, category: str = "needs_review") -> dict:
                 "admin_removed": is_admin_removed,
             }
         )
-    return {"ok": True, "items": items, "admin_removed": admin_removed, "category": category, "label": label}
+    return {
+        "ok": True, "items": items, "admin_removed": admin_removed, "category": category, "label": label,
+        "after": listing.get("after"), "before": listing.get("before"),
+        "has_more": bool(listing.get("after")), "limit": limit,
+    }
 
 
 def _ml_clean(v) -> str:
@@ -1418,7 +1432,48 @@ def api_sync():
 @app.get("/api/modqueue")
 @login_required()
 def api_modqueue():
-    return jsonify(modqueue(category=request.args.get("category") or "needs_review"))
+    return jsonify(
+        modqueue(
+            category=request.args.get("category") or "needs_review",
+            limit=request.args.get("limit") or 50,
+            after=request.args.get("after"),
+        )
+    )
+
+
+@app.get("/api/modqueue/ids")
+@login_required()
+def api_modqueue_ids():
+    """Every item waiting in this queue category (pages through the listing, 100/page, max 20 pages)
+    so 'select ALL waiting' can reach items beyond the current 50-item page."""
+    category = (request.args.get("category") or "needs_review").strip().lower()
+    spec = MODQUEUE_CATEGORIES.get(category)
+    if not spec:
+        return jsonify({"ok": False, "error": "unknown mod queue category"}), 400
+    endpoint, label = spec
+    ids: list[str] = []
+    after = None
+    pages = 0
+    while pages < 20:
+        url = f"/r/{current_sub()}/{endpoint}?limit=100&raw_json=1"
+        if after:
+            url += "&after=" + urllib.parse.quote(str(after), safe="")
+        st, j = rget(url)
+        if st != 200:
+            if not ids:
+                return jsonify({"ok": False, "status": st, "error": str(j)[:200]})
+            break
+        d = j.get("data") or {}
+        for ch in d.get("children") or []:
+            name = (ch.get("data") or {}).get("name")
+            if name:
+                ids.append(str(name))
+        pages += 1
+        after = d.get("after")
+        if not after:
+            break
+    ids = list(dict.fromkeys(ids))
+    return jsonify({"ok": True, "ids": ids, "count": len(ids), "pages": pages, "category": category, "label": label})
 
 
 @app.get("/api/modlog")
@@ -1500,8 +1555,8 @@ def api_moderate_bulk():
     body = request.get_json(silent=True) or {}
     ids = body.get("ids") or []
     action = str(body.get("action", ""))
-    if not isinstance(ids, list) or not ids or len(ids) > 100:
-        return jsonify({"ok": False, "error": "ids must be a list of 1..100"}), 400
+    if not isinstance(ids, list) or not ids or len(ids) > 1000:
+        return jsonify({"ok": False, "error": "ids must be a list of 1..1000"}), 400
     if action not in MODERATE_ACTIONS:
         return jsonify({"ok": False, "error": f"unknown action {action!r}"}), 400
     ids = [str(i) for i in ids if str(i).startswith(("t1_", "t3_"))]
@@ -2423,6 +2478,7 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
     <div class="formrow">
       <label class="meta"><input type="checkbox" id="mq-all"> select all</label>
       <span class="meta" id="mq-selcount">0 selected</span>
+      <button class="mini" id="mq-select-all-waiting" style="display:none" title="select every item waiting in this category, across all pages">select ALL waiting</button>
       <select id="mq-bulk-reason"><option value="">no removal reason</option></select>
       <button class="mini ok" data-bulk="approve">Approve selected</button>
       <button class="mini bad" data-bulk="remove">Remove selected</button>
@@ -2434,6 +2490,11 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
     </div>
   </div>
   <div id="mq"></div>
+  <div class="row" id="mq-pager" style="display:none">
+    <button class="mini" id="mq-prev">← Previous 50</button>
+    <button class="mini" id="mq-next">Next 50 →</button>
+    <span class="meta" id="mq-pageinfo"></span>
+  </div>
 </section>
 <section id="tab-modmail">
   <div class="row"><div id="mm-status" class="meta">loading…</div><button class="primary" id="mm-reload">Reload</button></div>
@@ -2575,21 +2636,25 @@ async function loadMeta(){
 
 // ---- mod queue
 let MQ_CAT="needs_review";
+let MQ_SEL=new Set(), MQ_AFTER=null, MQ_STACK=[], MQ_LAST=null, MQ_ALL_MODE=false, MQ_ALL_COUNT=0;
 const MQ_LABELS={needs_review:"Needs Review",reported:"Reported",removed:"Removed",edited:"Edited",unmoderated:"Unmoderated"};
 function renderMQ(d){
   const box=document.getElementById("mq"); box.textContent="";
   const catLabel=(d&&d.label)||MQ_LABELS[MQ_CAT]||MQ_CAT;
-  document.getElementById("mq-status").textContent=d.ok?(d.items.length+" item(s) · "+catLabel+(d.admin_removed?" · "+d.admin_removed+" removed by Reddit admins (shown — approve may return HTTP 500)":"")):("error: "+d.error);
+  document.getElementById("mq-status").textContent=d.ok?(d.items.length+" item(s) · "+catLabel+" · page "+(MQ_STACK.length+1)+(d.has_more?"":" (last)")+(d.admin_removed?" · "+d.admin_removed+" removed by Reddit admins (shown — approve may return HTTP 500)":"")):("error: "+d.error);
   if(!d.ok)return;
   if(!(d.items||[]).length){
     const emptyCard=el("div","card");
     emptyCard.appendChild(el("div","meta","Nothing in "+catLabel+"."));
-    box.appendChild(emptyCard); syncSel(); return;
+    box.appendChild(emptyCard); renderMQPager(d); syncSel(); return;
   }
   d.items.forEach(it=>{
     const c=el("div","card mq-item");
     const main=el("div","mq-main"), side=el("div","mq-side");
-    const cbl=el("label","meta"); const cb=el("input"); cb.type="checkbox"; cb.className="mq-cb"; cb.value=it.id; cb.style.marginRight="4px"; cbl.appendChild(cb); cbl.appendChild(document.createTextNode("select")); main.appendChild(cbl);
+    const cbl=el("label","meta"); const cb=el("input"); cb.type="checkbox"; cb.className="mq-cb"; cb.value=it.id; cb.style.marginRight="4px";
+    cb.checked=MQ_SEL.has(it.id);
+    cb.onchange=()=>{ if(cb.checked){MQ_SEL.add(it.id);} else {MQ_SEL.delete(it.id); if(MQ_ALL_MODE) MQ_ALL_MODE=false;} syncSel(); };
+    cbl.appendChild(cb); cbl.appendChild(document.createTextNode("select")); main.appendChild(cbl);
     main.appendChild(el("h3","",(it.kind==="t1"?"[comment] ":"[post] ")+(it.title||"(no title)")));
     main.appendChild(el("div","meta","u/"+it.author+" · "+ago(it.created_utc)+(it.edited_utc?" · edited "+ago(it.edited_utc):"")+" · score "+it.score+(it.num_comments!=null?" · "+it.num_comments+" comments":"")+(it.locked?" · locked":"")+(it.removed_by_category?" · removed: "+it.removed_by_category:"")));
     const adminRemoved = it.admin_removed || it.removed_by_category==="reddit" || /Removed by Reddit/.test(it.title||"") || /Removed by Reddit/.test(it.body||"");
@@ -2615,9 +2680,9 @@ function renderMQ(d){
     }
     const btns=el("div","btns mq-tools");
     function mk(label,cls,fn){const b=el("button",cls,label); b.onclick=async()=>{b.disabled=true; try{await fn();}catch(e){alert(e.message);} b.disabled=false;}; return b;}
-    const appB=mk("Approve","ok",async()=>{const r=await post("/api/moderate",{id:it.id,action:"approve"}); if(r.ok) c.remove(); else alert("Approve failed: "+(r.error||JSON.stringify(r)));});
-    const remB=mk("Deny (remove)","bad",async()=>{const body={id:it.id,action:"remove"}; if(reasonSel&&reasonSel.value) body.reason_id=reasonSel.value; const r=await post("/api/moderate",body); if(r.ok) c.remove(); else alert("Remove failed: "+(r.error||JSON.stringify(r)));});
-    const spamB=mk("Spam","bad",async()=>{const r=await post("/api/moderate",{id:it.id,action:"spam"}); if(r.ok) c.remove(); else alert("Spam failed: "+(r.error||JSON.stringify(r)));});
+    const appB=mk("Approve","ok",async()=>{const r=await post("/api/moderate",{id:it.id,action:"approve"}); if(r.ok){ MQ_SEL.delete(it.id); syncSel(); c.remove(); } else alert("Approve failed: "+(r.error||JSON.stringify(r)));});
+    const remB=mk("Deny (remove)","bad",async()=>{const body={id:it.id,action:"remove"}; if(reasonSel&&reasonSel.value) body.reason_id=reasonSel.value; const r=await post("/api/moderate",body); if(r.ok){ MQ_SEL.delete(it.id); syncSel(); c.remove(); } else alert("Remove failed: "+(r.error||JSON.stringify(r)));});
+    const spamB=mk("Spam","bad",async()=>{const r=await post("/api/moderate",{id:it.id,action:"spam"}); if(r.ok){ MQ_SEL.delete(it.id); syncSel(); c.remove(); } else alert("Spam failed: "+(r.error||JSON.stringify(r)));});
     if(adminRemoved){[appB,remB,spamB].forEach(b=>{b.disabled=true; b.title="Reddit admin-removed — the Reddit API answers HTTP 500 for approve/remove/spam"; b.style.opacity=".4"; b.style.cursor="not-allowed";});}
     btns.appendChild(appB); btns.appendChild(remB); btns.appendChild(spamB);
     btns.appendChild(mk(it.locked?"Unlock":"Lock","warn",async()=>{const r=await post("/api/moderate",{id:it.id,action:it.locked?"unlock":"lock"}); alert(r.ok?"done":"failed: "+JSON.stringify(r));}));
@@ -2650,15 +2715,63 @@ function renderMQ(d){
     }
     c.appendChild(main); c.appendChild(side); box.appendChild(c);
   });
-  syncSel();
+  renderMQPager(d); syncSel();
 }
-async function loadMQ(){document.getElementById("mq-status").textContent="loading…"; try{renderMQ(await api("/api/modqueue?category="+encodeURIComponent(MQ_CAT)));}catch(e){document.getElementById("mq-status").textContent="error: "+e.message;}}
+function renderMQPager(d){
+  MQ_LAST=d;
+  const page=document.getElementById("mq-pager"); if(!page) return;
+  page.style.display=(d&&d.ok&&(d.has_more||MQ_STACK.length))?"":"none";
+  const prev=document.getElementById("mq-prev"), next=document.getElementById("mq-next"), info=document.getElementById("mq-pageinfo");
+  if(prev) prev.disabled=MQ_STACK.length===0;
+  if(next) next.disabled=!(d&&d.after);
+  if(info) info.textContent="page "+(MQ_STACK.length+1)+(d&&d.has_more?" · more waiting":" · last page");
+  const aw=document.getElementById("mq-select-all-waiting");
+  if(aw) aw.style.display=((d&&d.has_more)||MQ_ALL_MODE)?"":"none";
+}
+async function loadMQ(){
+  document.getElementById("mq-status").textContent="loading…";
+  try{
+    const q="/api/modqueue?category="+encodeURIComponent(MQ_CAT)+(MQ_AFTER?("&after="+encodeURIComponent(MQ_AFTER)):"");
+    renderMQ(await api(q));
+  }catch(e){document.getElementById("mq-status").textContent="error: "+e.message;}
+}
+document.getElementById("mq-next").onclick=()=>{ if(MQ_LAST&&MQ_LAST.after){ MQ_STACK.push(MQ_AFTER); MQ_AFTER=MQ_LAST.after; loadMQ(); window.scrollTo(0,0); } };
+document.getElementById("mq-prev").onclick=()=>{ if(MQ_STACK.length){ MQ_AFTER=MQ_STACK.pop(); loadMQ(); window.scrollTo(0,0); } };
 document.getElementById("mq-reload").onclick=loadMQ;
-document.querySelectorAll("#mq-cats .mq-cat").forEach(b=>b.onclick=()=>{MQ_CAT=b.dataset.mqcat; document.querySelectorAll("#mq-cats .mq-cat").forEach(x=>x.classList.toggle("on",x===b)); loadMQ();});
-function selIds(){return Array.from(document.querySelectorAll("#mq .mq-cb:checked")).map(x=>x.value);}
-function syncSel(){const boxes=document.querySelectorAll("#mq .mq-cb"); const n=selIds().length; const sc=document.getElementById("mq-selcount"); if(sc)sc.textContent=n+" selected"; const all=document.getElementById("mq-all"); if(all){all.checked=boxes.length>0&&n===boxes.length; all.indeterminate=n>0&&n<boxes.length;}}
-document.getElementById("mq").addEventListener("change",e=>{if(e.target.classList.contains("mq-cb"))syncSel();});
-document.getElementById("mq-all").onchange=e=>{document.querySelectorAll("#mq .mq-cb").forEach(b=>{b.checked=e.target.checked;}); syncSel();};
+document.querySelectorAll("#mq-cats .mq-cat").forEach(b=>b.onclick=()=>{
+  MQ_CAT=b.dataset.mqcat; MQ_AFTER=null; MQ_STACK=[]; MQ_SEL.clear(); MQ_ALL_MODE=false; MQ_ALL_COUNT=0;
+  document.querySelectorAll("#mq-cats .mq-cat").forEach(x=>x.classList.toggle("on",x===b));
+  loadMQ();
+});
+function selIds(){return Array.from(MQ_SEL);}
+function syncSel(){
+  const boxes=document.querySelectorAll("#mq .mq-cb"); const n=MQ_SEL.size;
+  const sc=document.getElementById("mq-selcount"); if(sc) sc.textContent=n+" selected"+(MQ_ALL_MODE?" (all waiting)":"");
+  const all=document.getElementById("mq-all");
+  if(all){ const onPage=Array.from(boxes).filter(b=>b.checked).length; all.checked=boxes.length>0&&onPage===boxes.length; all.indeterminate=onPage>0&&onPage<boxes.length; }
+  const aw=document.getElementById("mq-select-all-waiting");
+  if(aw) aw.textContent=MQ_ALL_MODE?"clear selection":("select ALL waiting"+(MQ_ALL_COUNT?" ("+MQ_ALL_COUNT+")":""));
+}
+document.getElementById("mq-all").onchange=e=>{
+  const checked=e.target.checked;
+  document.querySelectorAll("#mq .mq-cb").forEach(b=>{ b.checked=checked; if(checked) MQ_SEL.add(b.value); else MQ_SEL.delete(b.value); });
+  if(!checked) MQ_ALL_MODE=false;
+  syncSel();
+};
+document.getElementById("mq-select-all-waiting").onclick=async()=>{
+  const btn=document.getElementById("mq-select-all-waiting");
+  if(MQ_ALL_MODE){ MQ_SEL.clear(); MQ_ALL_MODE=false; document.querySelectorAll("#mq .mq-cb").forEach(b=>{b.checked=false;}); syncSel(); return; }
+  const old=btn.textContent; btn.disabled=true; btn.textContent="loading all waiting…";
+  try{
+    const r=await api("/api/modqueue/ids?category="+encodeURIComponent(MQ_CAT));
+    if(!r.ok) throw new Error(errText(r));
+    MQ_ALL_COUNT=r.count; MQ_SEL=new Set(r.ids||[]); MQ_ALL_MODE=true;
+    document.querySelectorAll("#mq .mq-cb").forEach(b=>{ b.checked=MQ_SEL.has(b.value); });
+    syncSel();
+    btn.textContent="clear selection ("+MQ_ALL_COUNT+")";
+  }catch(e){ alert("select all failed: "+(e.message||e)); btn.textContent=old; }
+  btn.disabled=false;
+};
 const BULK_UI={hideT:null, baseTitle:document.title};
 function bulkBannerShow(text, done, pct){
   const b=document.getElementById("bulk-banner"); if(!b) return;
@@ -2711,6 +2824,7 @@ document.querySelectorAll("[data-bulk]").forEach(b=>b.onclick=async()=>{
       alert("bulk "+action+": "+st.succeeded+" ok, "+st.failed+" failed"+(errs?("\n"+errs+(st.failed>3?"\n… and "+(st.failed-3)+" more":"")):""));
       say("bulk "+action+" done: "+st.succeeded+" ok, "+st.failed+" failed");
       bulkBannerDone("bulk "+action+" finished: "+st.succeeded+" ok, "+st.failed+" failed", st.failed===0);
+      MQ_SEL.clear(); MQ_ALL_MODE=false; MQ_ALL_COUNT=0; MQ_AFTER=null; MQ_STACK=[];
       loadMQ();
     }
   }catch(e){alert("bulk failed: "+(e.message||e)); say("bulk error: "+(e.message||e)); bulkBannerDone("bulk "+action+" failed: "+(e.message||e), false);}
