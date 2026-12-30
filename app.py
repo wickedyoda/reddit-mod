@@ -943,14 +943,14 @@ def modmail_other_sub_error(their: str) -> dict:
     }
 
 
-def conv_guard(cid: str) -> dict | None:
+def conv_guard(cid: str, sub: str | None = None) -> dict | None:
     """Refuse a conversation that belongs to a subreddit other than the selected one.
     Returns an error dict, or None when the conversation is ours."""
     st, j = rget(f"/api/mod/conversations/{cid}")
     if st != 200:
         return {"ok": False, "status": st, "error": str(j)[:300]}
     their = conv_subreddit(j.get("conversation") or {})
-    cur = current_sub()
+    cur = sub or current_sub()
     if their and cur and their.lower() != cur.lower():
         return modmail_other_sub_error(their)
     return None
@@ -1068,10 +1068,10 @@ def modmail_reply(cid: str, body: str, internal: bool = False, author_hidden: bo
 MODMAIL_ACTIONS = ("archive", "unarchive", "highlight", "unhighlight", "mute", "unmute", "read", "unread")
 
 
-def modmail_action(cid: str, action: str, days: int = 3) -> dict:
+def modmail_action(cid: str, action: str, days: int = 3, user: str | None = None, sub: str | None = None) -> dict:
     if action not in MODMAIL_ACTIONS:
         return {"ok": False, "error": f"unknown action {action!r}"}
-    wrong = conv_guard(cid)
+    wrong = conv_guard(cid, sub=sub)
     if wrong:
         return wrong
     if action in ("archive", "unarchive", "highlight", "mute", "unmute"):
@@ -1088,7 +1088,7 @@ def modmail_action(cid: str, action: str, days: int = 3) -> dict:
         return {"ok": False, "error": "unhandled action"}
     errors = post_errors(res)
     ok = st in (200, 201, 204) and not errors
-    log_action("modmail:" + action, cid[:40], ok)
+    log_action("modmail:" + action, cid[:40], ok, user=user)
     return {"ok": ok, "status": st, "errors": errors, "result": res if not ok else None}
 
 
@@ -1451,16 +1451,28 @@ def _bulk_trim() -> None:
         BULK_JOBS.pop(k, None)
 
 
-def _bulk_worker(job_id: str, ids: list, action: str, reason_id: str, mod_note: str, user: str) -> None:
+def _bulk_start(kind: str, action: str, ids: list, user: str, sub: str | None = None) -> str:
+    job_id = pysecrets.token_hex(6)
+    with BULK_JOBS_LOCK:
+        _bulk_trim()
+        BULK_JOBS[job_id] = {
+            "kind": kind, "action": action, "subreddit": sub, "total": len(ids), "done": 0,
+            "succeeded": 0, "failed": 0, "errors": [], "started_at": time.time(),
+            "finished": False, "finished_at": None,
+        }
+    return job_id
+
+
+def _bulk_worker(job_id: str, ids: list, fn, audit_action: str, user: str) -> None:
     """Run the slow part (one Reddit call per item, ~0.5 s each) off the request thread,
-    so a 50-item bulk approve cannot outlive the browser/proxy timeout."""
+    so a 50-item bulk action cannot outlive the browser/proxy timeout."""
     try:
-        for thing_id in ids:
+        for item in ids:
             try:
-                res = moderate(thing_id, action, reason_id, mod_note, user=user)
+                res = fn(item)
             except Exception as exc:  # noqa: BLE001 - a single bad item must not kill the job
                 res = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:160]}"}
-                log_action(f"mod:{action}", f"{thing_id} error={type(exc).__name__}", False, user=user)
+                log_action(audit_action, f"{item} error={type(exc).__name__}", False, user=user)
             with BULK_JOBS_LOCK:
                 job = BULK_JOBS.get(job_id)
                 if job is None:
@@ -1471,7 +1483,7 @@ def _bulk_worker(job_id: str, ids: list, action: str, reason_id: str, mod_note: 
                 else:
                     job["failed"] += 1
                     if len(job["errors"]) < 25:
-                        job["errors"].append({"id": thing_id, "error": res.get("error") or f"HTTP {res.get('status')}"})
+                        job["errors"].append({"id": item, "error": res.get("error") or f"HTTP {res.get('status')}"})
             time.sleep(0.15)
     finally:
         with BULK_JOBS_LOCK:
@@ -1479,7 +1491,7 @@ def _bulk_worker(job_id: str, ids: list, action: str, reason_id: str, mod_note: 
             if job is not None:
                 job["finished"] = True
                 job["finished_at"] = time.time()
-                log(f"[bulk] {action} job={job_id} done {job['succeeded']} ok / {job['failed']} failed of {job['total']}")
+                log(f"[bulk] {job['kind']} {job['action']} job={job_id} done {job['succeeded']} ok / {job['failed']} failed of {job['total']}")
 
 
 @app.post("/api/moderate/bulk")
@@ -1497,26 +1509,60 @@ def api_moderate_bulk():
         return jsonify({"ok": False, "error": "no valid ids"}), 400
     u = g.get("user") or {}
     user = u.get("username") or _audit_user()
-    job_id = pysecrets.token_hex(6)
-    with BULK_JOBS_LOCK:
-        _bulk_trim()
-        BULK_JOBS[job_id] = {
-            "action": action, "total": len(ids), "done": 0, "succeeded": 0, "failed": 0,
-            "errors": [], "started_at": time.time(), "finished": False, "finished_at": None,
-        }
-    threading.Thread(target=_bulk_worker, args=(job_id, ids, action, str(body.get("reason_id", "")), str(body.get("mod_note", "")), user), daemon=True).start()
-    log(f"[bulk] started {action} job={job_id} n={len(ids)} by={user}")
-    return jsonify({"ok": True, "job": job_id, "total": len(ids), "action": action})
+    reason_id = str(body.get("reason_id", ""))
+    mod_note = str(body.get("mod_note", ""))
+    job_id = _bulk_start("moderate", action, ids, user)
+    threading.Thread(
+        target=_bulk_worker,
+        args=(job_id, ids, lambda thing_id: moderate(thing_id, action, reason_id, mod_note, user=user), f"mod:{action}", user),
+        daemon=True,
+    ).start()
+    log(f"[bulk] started moderate {action} job={job_id} n={len(ids)} by={user}")
+    return jsonify({"ok": True, "job": job_id, "total": len(ids), "action": action, "kind": "moderate"})
+
+
+@app.post("/api/modmail/bulk")
+@login_required()
+def api_modmail_bulk():
+    body = request.get_json(silent=True) or {}
+    ids = body.get("ids") or []
+    action = str(body.get("action", ""))
+    try:
+        days = int(body.get("days") or 3)
+    except (TypeError, ValueError):
+        days = 3
+    if not isinstance(ids, list) or not ids or len(ids) > 100:
+        return jsonify({"ok": False, "error": "ids must be a list of 1..100"}), 400
+    if action not in MODMAIL_ACTIONS:
+        return jsonify({"ok": False, "error": f"unknown action {action!r}"}), 400
+    if days not in (3, 7, 28):
+        days = 3
+    # conversation ids are short base36 tokens; reject anything that could alter the URL
+    ids = [str(i) for i in ids if re.fullmatch(r"[A-Za-z0-9_]{1,24}", str(i))]
+    if not ids:
+        return jsonify({"ok": False, "error": "no valid conversation ids"}), 400
+    u = g.get("user") or {}
+    user = u.get("username") or _audit_user()
+    sub = current_sub()
+    job_id = _bulk_start("modmail", action, ids, user, sub)
+    threading.Thread(
+        target=_bulk_worker,
+        args=(job_id, ids, lambda cid: modmail_action(cid, action, days, user=user, sub=sub), f"modmail:{action}", user),
+        daemon=True,
+    ).start()
+    log(f"[bulk] started modmail {action} job={job_id} n={len(ids)} sub={sub} by={user}")
+    return jsonify({"ok": True, "job": job_id, "total": len(ids), "action": action, "kind": "modmail"})
 
 
 @app.get("/api/moderate/bulk/<job_id>")
+@app.get("/api/modmail/bulk/<job_id>")
 @login_required()
-def api_moderate_bulk_status(job_id: str):
+def api_bulk_status(job_id: str):
     with BULK_JOBS_LOCK:
         job = BULK_JOBS.get(job_id)
         if not job:
             return jsonify({"ok": False, "error": "unknown bulk job (expired?)"}), 404
-        snap = {k: job[k] for k in ("action", "total", "done", "succeeded", "failed", "finished")}
+        snap = {k: job[k] for k in ("kind", "action", "total", "done", "succeeded", "failed", "finished")}
         snap["errors"] = list(job["errors"])[:10]
     snap["ok"] = True
     snap["job"] = job_id
@@ -2380,6 +2426,23 @@ textarea{width:100%;box-sizing:border-box;min-height:70px}
 </section>
 <section id="tab-modmail">
   <div class="row"><div id="mm-status" class="meta">loading…</div><button class="primary" id="mm-reload">Reload</button></div>
+  <div class="card" id="mm-bulk">
+    <div class="row">
+      <label class="meta"><input type="checkbox" id="mm-all" style="margin-right:4px">select all</label>
+      <span class="meta" id="mm-selcount">0 selected</span>
+      <button class="mini warn" data-mmbulk="archive">Archive</button>
+      <button class="mini warn" data-mmbulk="unarchive">Unarchive</button>
+      <button class="mini warn" data-mmbulk="highlight">Highlight</button>
+      <button class="mini warn" data-mmbulk="unhighlight">Unhighlight</button>
+      <button class="mini bad" data-mmbulk="mute" data-days="3">Mute 3d</button>
+      <button class="mini bad" data-mmbulk="mute" data-days="7">Mute 7d</button>
+      <button class="mini bad" data-mmbulk="mute" data-days="28">Mute 28d</button>
+      <button class="mini" data-mmbulk="unmute">Unmute</button>
+      <button class="mini" data-mmbulk="read">Mark read</button>
+      <button class="mini" data-mmbulk="unread">Mark unread</button>
+      <span class="meta" id="mm-bulk-status"></span>
+    </div>
+  </div>
   <div id="mm-body">
     <div id="mm-list"></div>
     <div id="mm-right">
@@ -2623,13 +2686,22 @@ document.querySelectorAll("[data-bulk]").forEach(b=>b.onclick=async()=>{
 
 // ---- modmail
 let mmCur=null;
+let MM_SEL=new Set();
 function renderMMList(d){
   const box=document.getElementById("mm-list"); box.textContent="";
   document.getElementById("mm-status").textContent=d.ok?(d.items.length+" conversation(s)"):("error: "+d.error);
   if(!d.ok)return;
+  const live=new Set(d.items.map(c=>c.id));
+  Array.from(MM_SEL).forEach(id=>{ if(!live.has(id)) MM_SEL.delete(id); });
   d.items.forEach(c=>{
     const card=el("div","card mm-item"+(c.id===mmCur?" on":""));
     card.dataset.cid=c.id;
+    const sel=el("label","meta"); sel.style.cssText="display:inline-flex;align-items:center;gap:4px;margin-bottom:2px";
+    const cb=el("input"); cb.type="checkbox"; cb.className="mm-cb"; cb.value=c.id; cb.checked=MM_SEL.has(c.id);
+    sel.appendChild(cb); sel.appendChild(document.createTextNode("select"));
+    sel.onclick=(ev)=>ev.stopPropagation(); cb.onclick=(ev)=>ev.stopPropagation();
+    cb.onchange=()=>{ if(cb.checked) MM_SEL.add(c.id); else MM_SEL.delete(c.id); syncMMSel(); };
+    card.appendChild(sel);
     const h=el("h3","",(c.subject||"(no subject)")+(c.isInternal?" [mod]" + (c.highlighted?" ★":""):""));
     card.appendChild(h);
     const who=c.author||c.authors||c.participant||"unknown";
@@ -2638,6 +2710,7 @@ function renderMMList(d){
     card.onclick=()=>openThread(c.id);
     box.appendChild(card);
   });
+  syncMMSel();
 }
 async function loadMM(){
   try{
@@ -2648,6 +2721,50 @@ async function loadMM(){
   }catch(e){document.getElementById("mm-status").textContent="error: "+e.message;}
 }
 document.getElementById("mm-reload").onclick=loadMM;
+function mmSelIds(){return Array.from(MM_SEL);}
+function syncMMSel(){
+  const boxes=document.querySelectorAll("#mm-list .mm-cb"); const n=mmSelIds().length;
+  const sc=document.getElementById("mm-selcount"); if(sc) sc.textContent=n+" selected";
+  const all=document.getElementById("mm-all");
+  if(all){ all.checked=boxes.length>0&&n===boxes.length; all.indeterminate=n>0&&n<boxes.length; }
+}
+document.getElementById("mm-all").onchange=e=>{
+  const checked=e.target.checked;
+  document.querySelectorAll("#mm-list .mm-cb").forEach(b=>{ b.checked=checked; if(checked) MM_SEL.add(b.value); else MM_SEL.delete(b.value); });
+  syncMMSel();
+};
+let MMBULK_RUNNING=false;
+document.querySelectorAll("[data-mmbulk]").forEach(b=>b.onclick=async()=>{
+  if(MMBULK_RUNNING){alert("a modmail bulk job is already running — wait for it to finish");return;}
+  const ids=mmSelIds(); if(!ids.length){alert("select at least one conversation first");return;}
+  const action=b.dataset.mmbulk;
+  const days=b.dataset.days?parseInt(b.dataset.days,10):3;
+  const label=action==="mute"?(action+" "+days+"d"):action;
+  if(!confirm(label+" on "+ids.length+" conversation(s)?"))return;
+  const body={ids:ids, action:action}; if(action==="mute") body.days=days;
+  const say=(t)=>{const s=document.getElementById("mm-bulk-status"); if(s) s.textContent=t;};
+  MMBULK_RUNNING=true; b.disabled=true; say(label+" "+ids.length+" conversation(s): starting…");
+  try{
+    const r0=await post("/api/modmail/bulk", body);
+    if(!r0.ok) throw new Error(errText(r0));
+    let st=null; const started=Date.now();
+    while(true){
+      await new Promise(res=>setTimeout(res, 900));
+      st=await api("/api/modmail/bulk/"+r0.job);
+      if(!st.ok) break;
+      say(label+" "+st.done+"/"+st.total+" · "+st.succeeded+" ok · "+st.failed+" failed");
+      if(st.finished) break;
+      if(Date.now()-started>15*60*1000){ say(label+" still running in background ("+st.done+"/"+st.total+") — reload to see"); break; }
+    }
+    if(st&&st.finished){
+      const errs=(st.errors||[]).slice(0,3).map(e=>e.id+": "+e.error).join(" | ");
+      alert("modmail "+action+": "+st.succeeded+" ok, "+st.failed+" failed"+(errs?("\n"+errs+(st.failed>3?"\n… and "+(st.failed-3)+" more":"")):""));
+      say("modmail "+action+" done: "+st.succeeded+" ok, "+st.failed+" failed");
+      loadMM();
+    }
+  }catch(e){alert("modmail bulk failed: "+(e.message||e)); say("modmail bulk error: "+(e.message||e));}
+  b.disabled=false; MMBULK_RUNNING=false;
+});
 async function openThread(cid){
   mmCur=cid;
   document.getElementById("user-panel").style.display="none";
