@@ -708,7 +708,13 @@ def modqueue(limit: int = 50, category: str = "needs_review", after: str | None 
     admin_removed = 0
     for ch in listing.get("children", []):
         d = ch.get("data", {})
-        is_admin_removed = "Removed by Reddit" in ((d.get("body") or "") + " " + (d.get("selftext") or "") + " " + (d.get("title") or ""))
+        rc = d.get("removed_by_category")
+        # Removed by Reddit admins/legal: genuinely not approvable through the API.
+        # "reddit" is the generic bucket (Crowd Control, reputation filter, spam filter) —
+        # those CAN be approved (modlog: approvelink … unspam).
+        is_admin_removed = rc in ("anti_evil_ops", "community_ops", "content_takedown", "copyright_takedown")
+        if "Removed by Reddit" in ((d.get("body") or "") + " " + (d.get("selftext") or "") + " " + (d.get("title") or "")):
+            is_admin_removed = True
         if is_admin_removed:
             admin_removed += 1
         reports = []
@@ -736,7 +742,8 @@ def modqueue(limit: int = 50, category: str = "needs_review", after: str | None 
                 "permalink": "https://www.reddit.com" + (d.get("permalink") or ""),
                 "reports": reports,
                 "locked": bool(d.get("locked")),
-                "removed_by_category": d.get("removed_by_category"),
+                "removed_by_category": rc,
+                "reddit_removed": bool(rc),
                 "admin_removed": is_admin_removed,
             }
         )
@@ -827,6 +834,8 @@ def moderate(thing_id: str, action: str, reason_id: str = "", mod_note: str = ""
             msg = json.dumps(errors)[:300]
         if st == 403 and action == "approve":
             msg = (msg + " " if msg else "") + "(HTTP 403 — Reddit refused the approve; very old/archived items cannot be approved)"
+        elif st == 500:
+            msg = (msg + " " if msg else "") + "(HTTP 500 — Reddit refused the action; content Reddit itself removed often cannot be approved this way)"
         elif msg:
             msg = f"{msg} (HTTP {st})"
         out["error"] = msg or f"Reddit returned HTTP {st}"
@@ -2657,8 +2666,9 @@ function renderMQ(d){
     cbl.appendChild(cb); cbl.appendChild(document.createTextNode("select")); main.appendChild(cbl);
     main.appendChild(el("h3","",(it.kind==="t1"?"[comment] ":"[post] ")+(it.title||"(no title)")));
     main.appendChild(el("div","meta","u/"+it.author+" · "+ago(it.created_utc)+(it.edited_utc?" · edited "+ago(it.edited_utc):"")+" · score "+it.score+(it.num_comments!=null?" · "+it.num_comments+" comments":"")+(it.locked?" · locked":"")+(it.removed_by_category?" · removed: "+it.removed_by_category:"")));
-    const adminRemoved = it.admin_removed || it.removed_by_category==="reddit" || /Removed by Reddit/.test(it.title||"") || /Removed by Reddit/.test(it.body||"");
-    if(adminRemoved) main.appendChild(el("div","meta","⚠ removed by Reddit admins — Reddit may answer HTTP 500 to Approve/Remove/Spam; you can still try"));
+    const redditRemoved = it.reddit_removed || it.admin_removed || !!it.removed_by_category || /Removed by Reddit/.test(it.title||"") || /Removed by Reddit/.test(it.body||"");
+    const adminRemoved = !!it.admin_removed || /Removed by Reddit/.test(it.title||"") || /Removed by Reddit/.test(it.body||"");
+    if(redditRemoved) main.appendChild(el("div","meta","⚠ removed by Reddit"+(adminRemoved?" admins":" (Crowd Control / filter)")+" — Approve/Remove may be rejected by Reddit; the buttons stay enabled and the console shows the real result"));
     if(it.reports&&it.reports.length){const rep=el("div","meta"); it.reports.forEach(r=>rep.appendChild(el("span","tag r",r))); main.appendChild(rep);}
     if(it.body){
       const bd=el("div","body",it.body);
@@ -2683,7 +2693,7 @@ function renderMQ(d){
     const appB=mk("Approve","ok",async()=>{const r=await post("/api/moderate",{id:it.id,action:"approve"}); if(r.ok){ MQ_SEL.delete(it.id); syncSel(); c.remove(); } else alert("Approve failed: "+(r.error||JSON.stringify(r)));});
     const remB=mk("Deny (remove)","bad",async()=>{const body={id:it.id,action:"remove"}; if(reasonSel&&reasonSel.value) body.reason_id=reasonSel.value; const r=await post("/api/moderate",body); if(r.ok){ MQ_SEL.delete(it.id); syncSel(); c.remove(); } else alert("Remove failed: "+(r.error||JSON.stringify(r)));});
     const spamB=mk("Spam","bad",async()=>{const r=await post("/api/moderate",{id:it.id,action:"spam"}); if(r.ok){ MQ_SEL.delete(it.id); syncSel(); c.remove(); } else alert("Spam failed: "+(r.error||JSON.stringify(r)));});
-    if(adminRemoved){[appB,remB,spamB].forEach(b=>{b.disabled=true; b.title="Reddit admin-removed — the Reddit API answers HTTP 500 for approve/remove/spam"; b.style.opacity=".4"; b.style.cursor="not-allowed";});}
+    if(redditRemoved){[appB,remB,spamB].forEach(b=>{b.title="removed by Reddit — Reddit may reject this action; you can still try";});}
     btns.appendChild(appB); btns.appendChild(remB); btns.appendChild(spamB);
     btns.appendChild(mk(it.locked?"Unlock":"Lock","warn",async()=>{const r=await post("/api/moderate",{id:it.id,action:it.locked?"unlock":"lock"}); alert(r.ok?"done":"failed: "+JSON.stringify(r));}));
     btns.appendChild(mk("Ignore reports","",async()=>{const r=await post("/api/moderate",{id:it.id,action:"ignore_reports"}); alert(r.ok?"done":"failed: "+JSON.stringify(r));}));
