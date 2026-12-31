@@ -5,7 +5,11 @@ WORKDIR /app
 COPY requirements.txt requirements.lock ./
 # --require-hashes: every artifact is pinned to its sha256 (requirements.lock is generated
 # from the resolved dependency set, so no unpinned network download happens here).
-RUN apk upgrade --no-cache \
+# APK_REFRESH busts the BuildKit cache for the apk upgrade (the build caches this layer, so
+# a freshly published Alpine security fix would otherwise be skipped until the ARG changes).
+ARG APK_REFRESH=2026-12-31
+RUN echo "apk refresh ${APK_REFRESH}" \
+ && apk upgrade --no-cache \
  && pip install --no-cache-dir --require-hashes -r requirements.lock \
  && pip uninstall -y setuptools \
  && addgroup -S app \
